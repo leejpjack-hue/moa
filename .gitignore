@@ -1,0 +1,15 @@
+# Secrets — never commit (use .env.example as the template)
+.env
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Benchmark output
+results/
+
+# OS / editor
+.DS_Store
+*.bak
+*.bak.*

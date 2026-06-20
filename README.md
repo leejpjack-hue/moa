@@ -1,0 +1,157 @@
+# MOA proxy + combination benchmark
+
+Two tools over your three model providers:
+
+1. **`bench.py`** — finds which **3-proposers + 1-aggregator** line-up gives the best
+   answers, using an LLM judge over a question set. *(the thing you asked for)*
+2. **`server.py`** — serves the chosen line-up as one OpenAI-compatible model
+   (`moa-best`) that any client can call.
+
+## Providers & protocols
+
+| Provider | Protocol | Endpoint | Models |
+|---|---|---|---|
+| MiniMax | **Anthropic** Messages | `https://api.minimaxi.com/anthropic` | `minimax-m3` |
+| z.ai (GLM Coding Plan) | OpenAI | `https://api.z.ai/api/coding/paas/v4` | `glm-5.2` |
+| OpenCode Go ("opencode go") | OpenAI | `https://opencode.ai/zen/go/v1` | `deepseek-v4-pro`, `deepseek-v4-flash`, `mimo-v2.5`, `qwen3.7-plus` |
+
+Keys are already in `.env`. These are the **subscription** endpoints (z.ai Coding
+Plan and OpenCode Go), *not* the pay-per-token ones — pointing a valid key at the
+wrong base URL returns "insufficient balance". All six models were verified
+generating live on 2026-06-20. `python bench.py list-models` prints the full
+catalog if you want to swap any id in `.env`.
+
+> **Note:** "deepseek flash 4" is the id `deepseek-v4-flash`. The reasoning models
+> (deepseek / glm / mimo) need a real token budget — with a tiny `max_tokens` they
+> spend it all "thinking" and return an empty answer. The benchmark default of
+> 1024 is fine.
+
+## Setup
+
+```bash
+cd moa-proxy
+python -m venv .venv && source .venv/bin/activate     # Python 3.9+
+pip install -r requirements.txt
+# .env already contains your keys
+```
+
+## Benchmark — find the best combination
+
+```bash
+python bench.py list-models      # configured + live-available models per provider
+python bench.py plan             # combinations + call-count estimate (NO api calls)
+python bench.py run              # run it; prints a leaderboard + saves results/
+```
+
+**What a combination is:** 3 proposers answer in parallel, then 1 aggregator
+synthesizes their answers into the final response. The benchmark scores each
+line-up's final answer.
+
+**Modes (`--combos`):**
+- `distinct` (default) — the 3 proposers span the 3 providers (MiniMax + GLM +
+  one opencode model); the aggregator is another opencode model. With your pool
+  that's **12 combinations** — directly answers "best 3-API + 1-aggregator setup".
+- `all` — every 3-proposer/1-aggregator combo from the model pool.
+
+**How it scores:** an LLM judge (`--judge`, default `deepseek-v4-pro`) rates each
+final answer 1–10 on correctness → completeness → reasoning → clarity, against a
+reference answer where one exists (see `questions.jsonl`). Combos are ranked by
+mean score, tie-broken by latency. Proposer answers are **cached per (model,
+question)** and reused across combos, so cost stays low.
+
+**Output:** a console leaderboard, plus `results/results_*.json` and
+`results/leaderboard_*.md`. The winner is printed as ready-to-paste `.env` lines.
+
+Useful flags: `--questions N` (subset), `--max-combos K` (sample), `--concurrency N`,
+`--judge MODEL`, `--pool a,b,c`, `--proposer-reasoning`, `--agg-reasoning`,
+`--proposer-max-tokens`, `--agg-max-tokens`, `--proposer-temp`, `--agg-temp`.
+
+```bash
+# quick shakeout: 2 questions, cap to 4 combos
+python bench.py run --questions 2 --max-combos 4
+```
+
+> **Judge caveat:** the default judge (`deepseek-v4-pro`) is also a contestant, so
+> there's mild self-preference bias. Use an independent judge (e.g. `--judge
+> minimax-m3`) for a cleaner ranking.
+
+## Tuning: reasoning-effort asymmetry (Fusion-style)
+
+The highest-leverage efficiency knob, straight from the Fusion playbook: **the
+panel doesn't need to think hard — only the judge does.** Both the proxy and the
+benchmark apply this:
+
+| Role | Thinking | Max tokens | Why |
+|---|---|---|---|
+| Panel (proposers) | **off** (`minimal`) | 1024 | Fast, cheap, diverse drafts |
+| Judge (aggregator) | **on** (`high`) | 4096 | Deep synthesis is where quality is made |
+
+Verified on OpenCode Go: `thinking:{type:disabled}` drops reasoning tokens to
+**zero** (graded `reasoning_effort` is accepted but not honored, so the on/off
+flag is what we use; unsupported providers fall back automatically). A bonus:
+turning panel thinking off also fixes reasoning models returning *empty* drafts
+when they'd otherwise spend the whole token budget thinking.
+
+Measured on this recipe: panel drafts ~2–4s each, judge synthesis ~7s.
+
+Override per run, e.g. let the panel think a little:
+```bash
+python bench.py run --proposer-reasoning low --agg-reasoning high
+```
+or in `.env`: `MOA_PROPOSER_REASONING`, `MOA_AGGREGATOR_REASONING`,
+`MOA_PROPOSER_MAX_TOKENS`, `MOA_AGGREGATOR_MAX_TOKENS`.
+
+> Two roles called "judge": the **aggregator-judge** synthesizes the final answer
+> (thinks hard); the **scoring-judge** in `bench.py` only emits a 1–10 verdict
+> (thinking off, for reliable JSON). Different jobs.
+
+## Proxy — serve the winning combination
+
+Set the panel + judge in `.env` (current default = your Fusion-style recipe):
+
+```
+MOA_PROPOSERS=minimax-m3,mimo-v2.5,deepseek-v4-flash
+MOA_AGGREGATOR=deepseek-v4-pro
+MOA_PROPOSER_REASONING=minimal     # panel thinks off
+MOA_AGGREGATOR_REASONING=high      # judge thinks hard
+```
+
+Run it:
+
+```bash
+set -a && source .env && set +a
+python server.py            # http://0.0.0.0:8000
+```
+
+Point any OpenAI client at it:
+
+| Setting | Value |
+|---|---|
+| `base_url` | `http://localhost:8000/v1` |
+| `api_key` | your `PROXY_API_KEY` (any non-empty string if auth left disabled) |
+| `model` | `moa-best` |
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="local-key")
+print(client.chat.completions.create(
+    model="moa-best",
+    messages=[{"role": "user", "content": "Explain CAP theorem."}],
+).choices[0].message.content)
+```
+
+Streaming is supported (proposers run first, then the aggregator answer streams).
+`smoke_test.py` is a ready-made client check.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `providers.py` | Protocol-aware model registry (Anthropic for MiniMax, OpenAI for the rest) |
+| `bench.py` | Combination benchmark + LLM judge + leaderboard |
+| `questions.jsonl` | Benchmark questions (edit/extend freely) |
+| `moa.py` | MOA orchestration (proposers → aggregation) |
+| `server.py` | OpenAI-compatible proxy |
+| `config.py` | Proxy recipe + settings |
+| `.env` | Credentials + recipe (already filled in) |
+| `smoke_test.py` | Proxy client check |

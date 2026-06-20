@@ -1,0 +1,246 @@
+"""Protocol-aware model registry for the three providers.
+
+Two wire protocols are spoken here:
+  - OpenAI Chat Completions  -> z.ai (GLM), opencode Zen
+  - Anthropic Messages       -> MiniMax  (POST {base}/v1/messages)
+
+Tokens, endpoints and upstream model ids all come from `.env` (auto-loaded).
+Edit `.env`, never this file, to fix a key / URL / model id.
+"""
+from __future__ import annotations
+
+import os
+from typing import AsyncIterator, Dict, List, Optional, Tuple
+
+import httpx
+from dotenv import load_dotenv
+from openai import AsyncOpenAI, BadRequestError
+
+load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
+
+TIMEOUT = float(os.getenv("MOA_TIMEOUT", "120"))
+
+# ---------------------------------------------------------------------------
+# Providers
+# ---------------------------------------------------------------------------
+PROVIDERS: Dict[str, dict] = {
+    "minimax": {
+        "protocol": "anthropic",
+        "base_url": os.getenv("MINIMAX_BASE_URL", "https://api.minimaxi.com/anthropic"),
+        "token": os.getenv("MINIMAX_API_KEY", ""),
+    },
+    "zai": {
+        "protocol": "openai",
+        # z.ai *Coding Plan* endpoint (subscription quota), not the general /api/paas/v4.
+        "base_url": os.getenv("ZAI_BASE_URL", "https://api.z.ai/api/coding/paas/v4"),
+        "token": os.getenv("ZAI_API_KEY", ""),
+    },
+    "opencode": {
+        "protocol": "openai",
+        # OpenCode *Go* subscription endpoint (note the /go/), not pay-per-token /zen/v1.
+        "base_url": os.getenv("OPENCODE_BASE_URL", "https://opencode.ai/zen/go/v1"),
+        "token": os.getenv("OPENCODE_API_KEY", ""),
+    },
+}
+
+# ---------------------------------------------------------------------------
+# Models: logical key -> (provider, upstream model id)
+# Ids confirmed against the live catalogs on 2026-06-20: z.ai Coding Plan
+# (/api/coding/paas/v4) and OpenCode Go (/zen/go/v1). All six are available.
+# ---------------------------------------------------------------------------
+MODELS: Dict[str, Tuple[str, str]] = {
+    "minimax-m3":        ("minimax",  os.getenv("MINIMAX_MODEL",        "MiniMax-M3")),
+    "glm-5.2":           ("zai",      os.getenv("GLM_MODEL",            "glm-5.2")),
+    "deepseek-v4-pro":   ("opencode", os.getenv("DEEPSEEK_PRO_MODEL",   "deepseek-v4-pro")),
+    "deepseek-v4-flash": ("opencode", os.getenv("DEEPSEEK_FLASH_MODEL", "deepseek-v4-flash")),
+    "mimo-v2.5":         ("opencode", os.getenv("MIMO_MODEL",           "mimo-v2.5")),
+    "qwen3.7-plus":      ("opencode", os.getenv("QWEN_MODEL",           "qwen3.7-plus")),
+}
+
+
+def provider_of(model_key: str) -> str:
+    return MODELS[model_key][0]
+
+
+# ---------------------------------------------------------------------------
+# Clients (lazy)
+# ---------------------------------------------------------------------------
+_openai_clients: Dict[str, AsyncOpenAI] = {}
+_http: Optional[httpx.AsyncClient] = None
+
+
+def _openai_client(provider: str) -> AsyncOpenAI:
+    if provider not in _openai_clients:
+        p = PROVIDERS[provider]
+        _openai_clients[provider] = AsyncOpenAI(
+            base_url=p["base_url"],
+            api_key=p["token"] or "sk-noauth",
+            timeout=TIMEOUT,
+            max_retries=2,
+        )
+    return _openai_clients[provider]
+
+
+def _http_client() -> httpx.AsyncClient:
+    global _http
+    if _http is None:
+        _http = httpx.AsyncClient(timeout=TIMEOUT)
+    return _http
+
+
+# ---------------------------------------------------------------------------
+# Anthropic (MiniMax) helpers
+# ---------------------------------------------------------------------------
+# Reasoning-effort control. The OpenCode Go / z.ai gateways honor a `thinking`
+# flag (verified: type=disabled -> zero reasoning tokens), whereas graded
+# `reasoning_effort` is accepted but not reliably honored — so we use the on/off
+# flag. "minimal"/"low"/"off" => think OFF (fast panel drafts); "medium"/"high"
+# => think ON (deep judge synthesis); None => provider default.
+_THINK_OFF = {"minimal", "low", "off", "none", "disabled", "false"}
+_THINK_ON = {"medium", "high", "on", "enabled", "true"}
+
+
+def _openai_reasoning_extra(reasoning: Optional[str]) -> Optional[dict]:
+    if not reasoning:
+        return None
+    r = reasoning.lower()
+    if r in _THINK_OFF:
+        return {"thinking": {"type": "disabled"}}
+    if r in _THINK_ON:
+        return {"thinking": {"type": "enabled"}}
+    return None
+
+
+def _split_system(messages: List[dict]) -> Tuple[str, List[dict]]:
+    system = "\n\n".join(
+        m["content"] for m in messages if m.get("role") == "system" and m.get("content")
+    )
+    conv = [
+        {"role": m["role"], "content": m["content"]}
+        for m in messages
+        if m.get("role") in ("user", "assistant")
+    ]
+    return system, conv
+
+
+async def _anthropic_complete(provider: str, model_id: str, messages: List[dict],
+                              temperature: float, max_tokens: int,
+                              reasoning: Optional[str] = None) -> str:
+    p = PROVIDERS[provider]
+    system, conv = _split_system(messages)
+    payload: dict = {
+        "model": model_id,
+        "messages": conv,
+        "max_tokens": max_tokens,
+    }
+    if (reasoning or "").lower() in _THINK_ON and max_tokens > 1280:
+        # Anthropic extended thinking requires temperature to be left at default.
+        payload["thinking"] = {"type": "enabled", "budget_tokens": min(max_tokens - 256, 4096)}
+    else:
+        payload["temperature"] = temperature
+    if system:
+        payload["system"] = system
+    headers = {
+        "content-type": "application/json",
+        "anthropic-version": "2023-06-01",
+        "x-api-key": p["token"],                       # Anthropic-style auth
+        "authorization": f"Bearer {p['token']}",       # MiniMax also accepts bearer; ignored if unused
+    }
+    r = await _http_client().post(f"{p['base_url']}/v1/messages", json=payload, headers=headers)
+    r.raise_for_status()
+    data = r.json()
+    return "".join(
+        b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"
+    ).strip()
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+async def complete(model_key: str, messages: List[dict], temperature: float,
+                   max_tokens: int, reasoning: Optional[str] = None) -> str:
+    """One non-streaming completion, regardless of the upstream protocol.
+    `reasoning` sets thinking effort (see _openai_reasoning_extra)."""
+    provider, model_id = MODELS[model_key]
+    if PROVIDERS[provider]["protocol"] == "anthropic":
+        return await _anthropic_complete(provider, model_id, messages, temperature, max_tokens, reasoning)
+    client = _openai_client(provider)
+    extra = _openai_reasoning_extra(reasoning)
+    try:
+        resp = await client.chat.completions.create(
+            model=model_id, messages=messages, temperature=temperature,
+            max_tokens=max_tokens, **({"extra_body": extra} if extra else {}),
+        )
+    except BadRequestError:  # provider rejected the thinking flag — retry plain
+        resp = await client.chat.completions.create(
+            model=model_id, messages=messages, temperature=temperature, max_tokens=max_tokens,
+        )
+    return (resp.choices[0].message.content or "").strip()
+
+
+async def stream(model_key: str, messages: List[dict], temperature: float,
+                 max_tokens: int, reasoning: Optional[str] = None) -> AsyncIterator[str]:
+    """Stream content deltas. Anthropic upstreams fall back to one full chunk."""
+    provider, model_id = MODELS[model_key]
+    if PROVIDERS[provider]["protocol"] == "anthropic":
+        yield await _anthropic_complete(provider, model_id, messages, temperature, max_tokens, reasoning)
+        return
+    client = _openai_client(provider)
+    extra = _openai_reasoning_extra(reasoning)
+    try:
+        s = await client.chat.completions.create(
+            model=model_id, messages=messages, temperature=temperature,
+            max_tokens=max_tokens, stream=True, **({"extra_body": extra} if extra else {}),
+        )
+    except BadRequestError:
+        s = await client.chat.completions.create(
+            model=model_id, messages=messages, temperature=temperature, max_tokens=max_tokens, stream=True,
+        )
+    async for chunk in s:
+        if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
+            yield chunk.choices[0].delta.content
+
+
+def supports_passthrough(model_key: str) -> bool:
+    """Raw chat-completions pass-through is only meaningful for OpenAI-protocol
+    upstreams (where tools / tool_calls map 1:1)."""
+    return PROVIDERS[provider_of(model_key)]["protocol"] == "openai"
+
+
+async def forward_chat_json(model_key: str, body: dict) -> dict:
+    """Transparent (non-stream) pass-through of a full chat-completions request —
+    preserves tools / tool_choice and returns the upstream response verbatim
+    (including structured tool_calls). Used for agentic/tool turns."""
+    provider, model_id = MODELS[model_key]
+    p = PROVIDERS[provider]
+    payload = {**body, "model": model_id, "stream": False}
+    headers = {"Authorization": f"Bearer {p['token']}", "Content-Type": "application/json"}
+    r = await _http_client().post(f"{p['base_url']}/chat/completions", json=payload, headers=headers)
+    r.raise_for_status()
+    return r.json()
+
+
+async def forward_chat_stream(model_key: str, body: dict) -> AsyncIterator[bytes]:
+    """Transparent streaming pass-through — relays the upstream SSE bytes as-is so
+    tool_call deltas reach the client intact."""
+    provider, model_id = MODELS[model_key]
+    p = PROVIDERS[provider]
+    payload = {**body, "model": model_id, "stream": True}
+    headers = {"Authorization": f"Bearer {p['token']}", "Content-Type": "application/json"}
+    async with _http_client().stream(
+        "POST", f"{p['base_url']}/chat/completions", json=payload, headers=headers
+    ) as r:
+        r.raise_for_status()
+        async for chunk in r.aiter_bytes():
+            yield chunk
+
+
+async def list_provider_models(provider: str) -> List[str]:
+    """Best-effort model discovery via the OpenAI-style /models endpoint."""
+    if PROVIDERS[provider]["protocol"] != "openai":
+        return []  # Anthropic-style endpoint has no standard list route here
+    try:
+        resp = await _openai_client(provider).models.list()
+        return [m.id for m in resp.data]
+    except Exception as e:  # noqa: BLE001
+        return [f"<error listing {provider}: {e}>"]
