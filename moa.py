@@ -25,6 +25,52 @@ def build_aggregation_messages(messages: List[dict], proposals: List[str]) -> Li
     return [{"role": "system", "content": combined_system}, *rest]
 
 
+def _sanitize_for_panel(messages: List[dict]) -> List[dict]:
+    """Flatten tool_calls / tool results to plain text so panel members (which run
+    WITHOUT tools) get a valid, clean conversation no API will reject."""
+    out: List[dict] = []
+    for m in messages:
+        role = m.get("role")
+        if role == "tool":
+            out.append({"role": "user", "content": f"[tool result] {m.get('content', '')}"})
+        elif role == "assistant":
+            content = m.get("content") or ""
+            tcs = m.get("tool_calls") or []
+            if tcs:
+                calls = "; ".join(
+                    f"{tc.get('function', {}).get('name', '?')}({tc.get('function', {}).get('arguments', '')})"
+                    for tc in tcs
+                )
+                content = (content + f"\n[called tools: {calls}]").strip()
+            out.append({"role": "assistant", "content": content or "(no content)"})
+        elif role in ("system", "user"):
+            c = m.get("content")
+            if isinstance(c, list):  # multimodal -> text only
+                c = " ".join(p.get("text", "") for p in c if isinstance(p, dict))
+            out.append({"role": role, "content": c or ""})
+    return out
+
+
+async def run_panel(messages: List[dict]) -> List[str]:
+    """Panel drafts for a (possibly tool-laden) conversation, with tools stripped.
+    Used to MOA-inform the judge on agentic/coding turns."""
+    return await _run_proposer_layers(_sanitize_for_panel(messages))
+
+
+def inject_panel_drafts(body: dict, drafts: List[str]) -> dict:
+    """Insert panel drafts as an advisory system message into a chat-completions
+    body, preserving tools / tool_choice / messages / stream."""
+    if not drafts:
+        return body
+    refs = "\n\n".join(f"[Draft {i + 1}]\n{d}" for i, d in enumerate(drafts))
+    hint = {"role": "system", "content": f"{config.PANEL_TOOL_HINT}\n\n{refs}"}
+    msgs = list(body.get("messages") or [])
+    i = 0
+    while i < len(msgs) and msgs[i].get("role") == "system":
+        i += 1
+    return {**body, "messages": msgs[:i] + [hint] + msgs[i:]}
+
+
 async def _propose(model_key: str, messages: List[dict]) -> Tuple[str, Optional[str]]:
     """Run one proposer; a failure returns None so a dead upstream is skipped."""
     try:

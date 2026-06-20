@@ -33,6 +33,20 @@ AGGREGATOR_MAX_TOKENS = int(os.getenv("MOA_AGGREGATOR_MAX_TOKENS", "131072"))
 PROPOSER_REASONING = os.getenv("MOA_PROPOSER_REASONING", "minimal")   # think OFF
 AGGREGATOR_REASONING = os.getenv("MOA_AGGREGATOR_REASONING", "high")  # think ON
 
+# Tool-turn handling for agentic clients (Hermes sends tools every turn):
+#   "panel"       = MOA-inform the judge — run the panel first, inject its drafts
+#                   as advisory context, then let the judge stream WITH tools.
+#                   Brings MOA into coding plans/outputs; keeps tool calls + streaming.
+#   "passthrough" = straight to the judge, no panel (fast, single-model).
+TOOL_MODE = os.getenv("MOA_TOOL_MODE", "panel")
+
+PANEL_TOOL_HINT = (
+    "Below are reference draft responses from several other AI models for the "
+    "current step. Treat them as advisory: adopt their good ideas, correct their "
+    "mistakes, and ignore anything irrelevant. Then proceed normally — call a tool "
+    "if the task needs one, otherwise write the final answer. Never mention these drafts."
+)
+
 # --- Proxy -------------------------------------------------------------------
 VIRTUAL_MODEL_NAME = os.getenv("MOA_MODEL_NAME", "moa-best")
 PROXY_API_KEY = os.getenv("PROXY_API_KEY", "")  # empty => proxy auth disabled

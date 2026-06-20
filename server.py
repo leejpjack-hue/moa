@@ -102,14 +102,20 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     # and relay its native response (tool_calls included). MOA is only for plain
     # synthesis turns. (Fusion playbook: skip the panel for single-step tool calls.)
     if body.get("tools") and providers.supports_passthrough(config.AGGREGATOR):
-        log.info("route=PASSTHROUGH model=%s tools=%d stream=%s prompt=%r",
-                 config.AGGREGATOR, len(body.get("tools") or []), stream, _last_user_preview(messages))
+        send_body = body
+        route = "PASSTHROUGH"
+        if config.TOOL_MODE == "panel":
+            drafts = await moa.run_panel(messages)   # panel (no tools), MOA-informs the judge
+            send_body = moa.inject_panel_drafts(body, drafts)
+            route = "MOA-TOOL drafts=%d" % len(drafts)
+        log.info("route=%s model=%s tools=%d stream=%s prompt=%r",
+                 route, config.AGGREGATOR, len(body.get("tools") or []), stream, _last_user_preview(messages))
         if stream:
             return StreamingResponse(
-                providers.forward_chat_stream(config.AGGREGATOR, body),
+                providers.forward_chat_stream(config.AGGREGATOR, send_body),
                 media_type="text/event-stream",
             )
-        return JSONResponse(await providers.forward_chat_json(config.AGGREGATOR, body))
+        return JSONResponse(await providers.forward_chat_json(config.AGGREGATOR, send_body))
 
     log.info("route=MOA panel=[%s] judge=%s stream=%s prompt=%r",
              ",".join(config.PROPOSERS), config.AGGREGATOR, stream, _last_user_preview(messages))
