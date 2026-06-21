@@ -9,12 +9,17 @@ Edit `.env`, never this file, to fix a key / URL / model id.
 """
 from __future__ import annotations
 
+import asyncio
 import os
 from typing import AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
 from dotenv import load_dotenv
 from openai import AsyncOpenAI, BadRequestError
+
+# Transient connection failures worth retrying (stale keep-alive, drops, etc.).
+_RETRY_EXC = (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError,
+              httpx.WriteError, httpx.PoolTimeout, httpx.ConnectTimeout)
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
@@ -214,10 +219,21 @@ async def forward_chat_json(model_key: str, body: dict) -> dict:
     provider, model_id = MODELS[model_key]
     p = PROVIDERS[provider]
     payload = {**body, "model": model_id, "stream": False}
+    payload.pop("stream_options", None)  # only valid with stream=true; we force stream off here
     headers = {"Authorization": f"Bearer {p['token']}", "Content-Type": "application/json"}
-    r = await _http_client().post(f"{p['base_url']}/chat/completions", json=payload, headers=headers)
-    r.raise_for_status()
-    return r.json()
+    url = f"{p['base_url']}/chat/completions"
+    last_exc = None
+    for attempt in range(3):
+        try:
+            r = await _http_client().post(url, json=payload, headers=headers)
+            if r.is_error:
+                raise httpx.HTTPStatusError(
+                    f"{r.status_code} from {model_id}: {r.text[:1000]}", request=r.request, response=r)
+            return r.json()
+        except _RETRY_EXC as e:  # reconnect on transient drops
+            last_exc = e
+            await asyncio.sleep(0.6 * (attempt + 1))
+    raise last_exc
 
 
 async def forward_chat_stream(model_key: str, body: dict) -> AsyncIterator[bytes]:
@@ -227,12 +243,26 @@ async def forward_chat_stream(model_key: str, body: dict) -> AsyncIterator[bytes
     p = PROVIDERS[provider]
     payload = {**body, "model": model_id, "stream": True}
     headers = {"Authorization": f"Bearer {p['token']}", "Content-Type": "application/json"}
-    async with _http_client().stream(
-        "POST", f"{p['base_url']}/chat/completions", json=payload, headers=headers
-    ) as r:
-        r.raise_for_status()
-        async for chunk in r.aiter_bytes():
-            yield chunk
+    url = f"{p['base_url']}/chat/completions"
+    last_exc = None
+    for attempt in range(3):
+        yielded = False
+        try:
+            async with _http_client().stream("POST", url, json=payload, headers=headers) as r:
+                if r.is_error:
+                    await r.aread()
+                    raise httpx.HTTPStatusError(
+                        f"{r.status_code} from {model_id}: {r.text[:1000]}", request=r.request, response=r)
+                async for chunk in r.aiter_bytes():
+                    yielded = True
+                    yield chunk
+            return
+        except _RETRY_EXC as e:
+            last_exc = e
+            if yielded:  # already streamed bytes — can't safely restart
+                raise
+            await asyncio.sleep(0.6 * (attempt + 1))
+    raise last_exc
 
 
 async def list_provider_models(provider: str) -> List[str]:
