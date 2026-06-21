@@ -190,9 +190,19 @@ async def _handle_tools(body, messages, stream, cid, created, model_name):
 
     if mode == "panel":
         drafts = await moa.run_panel(messages)
-        send_body = moa.inject_panel_drafts(body, drafts)
-        log.info("route=MOA-TOOL drafts=%d model=%s tools=%d stream=%s prompt=%r",
-                 len(drafts), config.AGGREGATOR, ntools, stream, prompt)
+        send_body = dict(moa.inject_panel_drafts(body, drafts))
+        # Apply the configured judge reasoning + output cap, which OpenCode's body
+        # would otherwise override (this is the per-turn judge cost control).
+        send_body["max_tokens"] = min(
+            int(send_body.get("max_tokens") or config.AGGREGATOR_MAX_TOKENS),
+            config.AGGREGATOR_MAX_TOKENS,
+        )
+        _extra = providers._openai_reasoning_extra(config.AGGREGATOR_REASONING)
+        if _extra:
+            send_body.update(_extra)
+        log.info("route=MOA-TOOL drafts=%d judge=%s reasoning=%s max_tokens=%d tools=%d stream=%s prompt=%r",
+                 len(drafts), config.AGGREGATOR, config.AGGREGATOR_REASONING,
+                 send_body["max_tokens"], ntools, stream, prompt)
         send_to = config.AGGREGATOR
     else:  # passthrough
         send_body = body

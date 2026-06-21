@@ -68,7 +68,13 @@ def inject_panel_drafts(body: dict, drafts: List[str]) -> dict:
     body, preserving tools / tool_choice / messages / stream."""
     if not drafts:
         return body
-    refs = "\n\n".join(f"[Draft {i + 1}]\n{d}" for i, d in enumerate(drafts))
+    cap = config.PANEL_DRAFT_MAX_CHARS
+    parts = []
+    for i, d in enumerate(drafts):
+        if cap and len(d) > cap:
+            d = d[:cap].rstrip() + " …[truncated]"
+        parts.append(f"[Draft {i + 1}]\n{d}")
+    refs = "\n\n".join(parts)
     hint = {"role": "system", "content": f"{config.PANEL_TOOL_HINT}\n\n{refs}"}
     msgs = list(body.get("messages") or [])
     i = 0

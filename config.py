@@ -45,6 +45,9 @@ AGGREGATOR_REASONING = os.getenv("MOA_AGGREGATOR_REASONING", "medium")
 TOOL_MODE = os.getenv("MOA_TOOL_MODE", "driver")
 # Cheap model that drives the tool/reasoning loop in "driver" mode.
 MOA_DRIVER = os.getenv("MOA_DRIVER", "deepseek-v4-flash")
+# Panel mode: cap each injected draft (the judge already has the full conversation,
+# so full drafts just balloon its input). 0 = no trim.
+PANEL_DRAFT_MAX_CHARS = int(os.getenv("MOA_DRAFT_MAX_CHARS", "1500"))
 
 PANEL_TOOL_HINT = (
     "Below are reference draft responses from several other AI models for the "
