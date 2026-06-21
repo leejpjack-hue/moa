@@ -51,10 +51,16 @@ def _sanitize_for_panel(messages: List[dict]) -> List[dict]:
     return out
 
 
-async def run_panel(messages: List[dict]) -> List[str]:
+async def run_panel(messages: List[dict], exclude: Optional[List[str]] = None) -> List[str]:
     """Panel drafts for a (possibly tool-laden) conversation, with tools stripped.
-    Used to MOA-inform the judge on agentic/coding turns."""
-    return await _run_proposer_layers(_sanitize_for_panel(messages))
+    `exclude` skips models already used (e.g. the tool-loop driver). Single round."""
+    skip = set(exclude or [])
+    sanitized = _sanitize_for_panel(messages)
+    members = [p for p in config.PROPOSERS if p in providers.MODELS and p not in skip]
+    if not members:
+        return []
+    results = await asyncio.gather(*[_propose(k, sanitized) for k in members])
+    return [t for _, t in results if t]
 
 
 def inject_panel_drafts(body: dict, drafts: List[str]) -> dict:

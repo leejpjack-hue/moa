@@ -9,6 +9,7 @@ Point any OpenAI client at  http://<host>:<port>/v1  with model = MOA_MODEL_NAME
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -36,13 +37,39 @@ def _check_auth(authorization: Optional[str]) -> None:
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 
+HEARTBEAT = ": keepalive\n\n"  # SSE comment — ignored by clients, keeps the stream alive
+
+
+async def _with_heartbeats(coro):
+    """Await `coro`, periodically yielding ('hb', None); finally yields ('done', result).
+    Lets a streaming generator keep the connection alive during buffered work."""
+    task = asyncio.ensure_future(coro)
+    while True:
+        done, _ = await asyncio.wait({task}, timeout=15)
+        if task in done:
+            yield "done", task.result()
+            return
+        yield "hb", None
+
+
+def _completion_json(cid: str, created: int, model: str, content: str) -> dict:
+    return {
+        "id": cid, "object": "chat.completion", "created": created, "model": model,
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
+                     "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    }
+
+
 def _sse_chunk(cid: str, created: int, model: str, *, role: Optional[str] = None,
-               content: Optional[str] = None, finish: Optional[str] = None) -> str:
+               content: Optional[str] = None, tool_calls=None, finish: Optional[str] = None) -> str:
     delta: dict = {}
     if role is not None:
         delta["role"] = role
     if content is not None:
         delta["content"] = content
+    if tool_calls is not None:
+        delta["tool_calls"] = tool_calls
     payload = {
         "id": cid,
         "object": "chat.completion.chunk",
@@ -83,6 +110,102 @@ def _last_user_preview(messages, n: int = 140) -> str:
     return ""
 
 
+async def _driver_stream(body, messages, cid, created, model_name, ntools, prompt):
+    """Streaming 'driver' mode: cheap model drives the tool loop; judge synthesizes
+    only final answers."""
+    yield _sse_chunk(cid, created, model_name, role="assistant")
+
+    # Phase 1 — driver classifies (tool call vs final answer), buffered w/ heartbeats.
+    driver_resp = None
+    async for kind, val in _with_heartbeats(providers.forward_chat_json(config.MOA_DRIVER, body)):
+        if kind == "hb":
+            yield HEARTBEAT
+        else:
+            driver_resp = val
+    choice = driver_resp["choices"][0]
+    dmsg = choice["message"]
+
+    if dmsg.get("tool_calls"):  # tool-loop turn — relay driver, no judge
+        log.info("route=DRIVER-TOOL driver=%s tools=%d stream=True prompt=%r",
+                 config.MOA_DRIVER, ntools, prompt)
+        if dmsg.get("content"):
+            yield _sse_chunk(cid, created, model_name, content=dmsg["content"])
+        yield _sse_chunk(cid, created, model_name, tool_calls=dmsg["tool_calls"])
+        yield _sse_chunk(cid, created, model_name, finish=choice.get("finish_reason") or "tool_calls")
+        yield "data: [DONE]\n\n"
+        return
+
+    # Phase 2 — final answer: MOA synthesis (the "end"). Panel w/ heartbeats, judge streams.
+    panel = []
+    async for kind, val in _with_heartbeats(moa.run_panel(messages, exclude=[config.MOA_DRIVER])):
+        if kind == "hb":
+            yield HEARTBEAT
+        else:
+            panel = val
+    candidates = ([dmsg["content"]] if dmsg.get("content") else []) + panel
+    agg_messages = moa.build_aggregation_messages(moa._sanitize_for_panel(messages), candidates)
+    log.info("route=MOA-FINAL driver=%s panel=%d judge=%s stream=True prompt=%r",
+             config.MOA_DRIVER, len(panel), config.AGGREGATOR, prompt)
+    try:
+        async for delta in providers.stream(config.AGGREGATOR, agg_messages,
+                                            config.AGGREGATOR_TEMPERATURE,
+                                            config.AGGREGATOR_MAX_TOKENS,
+                                            config.AGGREGATOR_REASONING):
+            yield _sse_chunk(cid, created, model_name, content=delta)
+    except Exception as e:  # noqa: BLE001
+        log.exception("synthesis stream error")
+        yield _sse_chunk(cid, created, model_name, content=f"\n\n[MOA error: {e}]")
+    yield _sse_chunk(cid, created, model_name, finish="stop")
+    yield "data: [DONE]\n\n"
+
+
+async def _handle_tools(body, messages, stream, cid, created, model_name):
+    """Route a tool-bearing (agentic) request per config.TOOL_MODE."""
+    prompt = _last_user_preview(messages)
+    ntools = len(body.get("tools") or [])
+    mode = config.TOOL_MODE
+
+    if mode == "driver":
+        if stream:
+            return StreamingResponse(
+                _driver_stream(body, messages, cid, created, model_name, ntools, prompt),
+                media_type="text/event-stream",
+            )
+        driver_resp = await providers.forward_chat_json(config.MOA_DRIVER, body)
+        dmsg = driver_resp["choices"][0]["message"]
+        if dmsg.get("tool_calls"):
+            log.info("route=DRIVER-TOOL driver=%s tools=%d stream=False prompt=%r",
+                     config.MOA_DRIVER, ntools, prompt)
+            return JSONResponse(driver_resp)
+        panel = await moa.run_panel(messages, exclude=[config.MOA_DRIVER])
+        candidates = ([dmsg["content"]] if dmsg.get("content") else []) + panel
+        agg_messages = moa.build_aggregation_messages(moa._sanitize_for_panel(messages), candidates)
+        log.info("route=MOA-FINAL driver=%s panel=%d judge=%s stream=False prompt=%r",
+                 config.MOA_DRIVER, len(panel), config.AGGREGATOR, prompt)
+        answer = await providers.complete(config.AGGREGATOR, agg_messages,
+                                          config.AGGREGATOR_TEMPERATURE,
+                                          config.AGGREGATOR_MAX_TOKENS,
+                                          config.AGGREGATOR_REASONING)
+        return JSONResponse(_completion_json(cid, created, model_name, answer))
+
+    if mode == "panel":
+        drafts = await moa.run_panel(messages)
+        send_body = moa.inject_panel_drafts(body, drafts)
+        log.info("route=MOA-TOOL drafts=%d model=%s tools=%d stream=%s prompt=%r",
+                 len(drafts), config.AGGREGATOR, ntools, stream, prompt)
+        send_to = config.AGGREGATOR
+    else:  # passthrough
+        send_body = body
+        log.info("route=PASSTHROUGH model=%s tools=%d stream=%s prompt=%r",
+                 config.AGGREGATOR, ntools, stream, prompt)
+        send_to = config.AGGREGATOR
+
+    if stream:
+        return StreamingResponse(providers.forward_chat_stream(send_to, send_body),
+                                 media_type="text/event-stream")
+    return JSONResponse(await providers.forward_chat_json(send_to, send_body))
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request, authorization: Optional[str] = Header(default=None)):
     _check_auth(authorization)
@@ -97,25 +220,12 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     cid = "chatcmpl-" + uuid.uuid4().hex
     created = int(time.time())
 
-    # Agentic / tool-calling turns: MOA can't synthesize structured tool_calls,
-    # so pass the request straight through to the judge model with tools intact
-    # and relay its native response (tool_calls included). MOA is only for plain
-    # synthesis turns. (Fusion playbook: skip the panel for single-step tool calls.)
-    if body.get("tools") and providers.supports_passthrough(config.AGGREGATOR):
-        send_body = body
-        route = "PASSTHROUGH"
-        if config.TOOL_MODE == "panel":
-            drafts = await moa.run_panel(messages)   # panel (no tools), MOA-informs the judge
-            send_body = moa.inject_panel_drafts(body, drafts)
-            route = "MOA-TOOL drafts=%d" % len(drafts)
-        log.info("route=%s model=%s tools=%d stream=%s prompt=%r",
-                 route, config.AGGREGATOR, len(body.get("tools") or []), stream, _last_user_preview(messages))
-        if stream:
-            return StreamingResponse(
-                providers.forward_chat_stream(config.AGGREGATOR, send_body),
-                media_type="text/event-stream",
-            )
-        return JSONResponse(await providers.forward_chat_json(config.AGGREGATOR, send_body))
+    # Agentic / tool-calling turns. Routed per config.TOOL_MODE — "driver" keeps
+    # the judge OUT of the tool loop (Fusion-style), using it only to synthesize
+    # final answers.
+    if body.get("tools") and providers.supports_passthrough(config.MOA_DRIVER) \
+            and providers.supports_passthrough(config.AGGREGATOR):
+        return await _handle_tools(body, messages, stream, cid, created, model_name)
 
     log.info("route=MOA panel=[%s] judge=%s stream=%s prompt=%r",
              ",".join(config.PROPOSERS), config.AGGREGATOR, stream, _last_user_preview(messages))

@@ -29,16 +29,22 @@ AGGREGATOR_TEMPERATURE = float(os.getenv("MOA_AGGREGATOR_TEMP", "0.3"))
 # their whole token budget on hidden thinking and returning an empty draft.)
 # 1M is the *context* window; 131072 (128K) is the max *output* these APIs accept.
 PROPOSER_MAX_TOKENS = int(os.getenv("MOA_PROPOSER_MAX_TOKENS", "131072"))
-AGGREGATOR_MAX_TOKENS = int(os.getenv("MOA_AGGREGATOR_MAX_TOKENS", "131072"))
+AGGREGATOR_MAX_TOKENS = int(os.getenv("MOA_AGGREGATOR_MAX_TOKENS", "16384"))
 PROPOSER_REASONING = os.getenv("MOA_PROPOSER_REASONING", "minimal")   # think OFF
-AGGREGATOR_REASONING = os.getenv("MOA_AGGREGATOR_REASONING", "high")  # think ON
+AGGREGATOR_REASONING = os.getenv("MOA_AGGREGATOR_REASONING", "medium")
 
 # Tool-turn handling for agentic clients (Hermes sends tools every turn):
-#   "panel"       = MOA-inform the judge — run the panel first, inject its drafts
-#                   as advisory context, then let the judge stream WITH tools.
-#                   Brings MOA into coding plans/outputs; keeps tool calls + streaming.
-#   "passthrough" = straight to the judge, no panel (fast, single-model).
-TOOL_MODE = os.getenv("MOA_TOOL_MODE", "panel")
+#   "driver"      = Fusion-style (recommended). A cheap driver model (MOA_DRIVER)
+#                   runs the tool/reasoning loop; the expensive judge
+#                   (MOA_AGGREGATOR) is invoked ONLY to synthesize FINAL answers
+#                   (turns with no tool call) — so no judge tokens are burned
+#                   inside the loop, matching how OpenRouter Fusion behaves.
+#   "panel"       = run the panel every turn and let the judge stream WITH tools
+#                   (judge-heavy: spends judge tokens on every step).
+#   "passthrough" = straight to the judge, no panel (single-model, judge-heavy).
+TOOL_MODE = os.getenv("MOA_TOOL_MODE", "driver")
+# Cheap model that drives the tool/reasoning loop in "driver" mode.
+MOA_DRIVER = os.getenv("MOA_DRIVER", "deepseek-v4-flash")
 
 PANEL_TOOL_HINT = (
     "Below are reference draft responses from several other AI models for the "
