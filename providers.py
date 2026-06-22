@@ -34,6 +34,13 @@ PROVIDERS: Dict[str, dict] = {
         "base_url": os.getenv("MINIMAX_BASE_URL", "https://api.minimaxi.com/anthropic"),
         "token": os.getenv("MINIMAX_API_KEY", ""),
     },
+    "minimax-oai": {
+        "protocol": "openai",
+        # MiniMax's OpenAI-compatible endpoint (same key as the Anthropic one) —
+        # supports tool calls, so M3 can drive the tool loop here.
+        "base_url": os.getenv("MINIMAX_OAI_BASE_URL", "https://api.minimaxi.com/v1"),
+        "token": os.getenv("MINIMAX_API_KEY", ""),
+    },
     "zai": {
         "protocol": "openai",
         # z.ai *Coding Plan* endpoint (subscription quota), not the general /api/paas/v4.
@@ -55,6 +62,9 @@ PROVIDERS: Dict[str, dict] = {
 # ---------------------------------------------------------------------------
 MODELS: Dict[str, Tuple[str, str]] = {
     "minimax-m3":        ("minimax",  os.getenv("MINIMAX_MODEL",        "MiniMax-M3")),
+    # MiniMax M3 via MiniMax's OpenAI-compatible endpoint (OpenAI protocol) — used
+    # as the tool-driving M3 in m3judge mode; same key as the Anthropic entry above.
+    "minimax-m3-oai":    ("minimax-oai", os.getenv("MINIMAX_OAI_MODEL", "MiniMax-M3")),
     "glm-5.2":           ("zai",      os.getenv("GLM_MODEL",            "glm-5.2")),
     "deepseek-v4-pro":   ("opencode", os.getenv("DEEPSEEK_PRO_MODEL",   "deepseek-v4-pro")),
     "deepseek-v4-flash": ("opencode", os.getenv("DEEPSEEK_FLASH_MODEL", "deepseek-v4-flash")),

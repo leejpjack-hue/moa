@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import re
 from typing import AsyncIterator, List, Optional, Tuple
 
 import config
@@ -51,12 +53,15 @@ def _sanitize_for_panel(messages: List[dict]) -> List[dict]:
     return out
 
 
-async def run_panel(messages: List[dict], exclude: Optional[List[str]] = None) -> List[str]:
+async def run_panel(messages: List[dict], exclude: Optional[List[str]] = None,
+                    models: Optional[List[str]] = None) -> List[str]:
     """Panel drafts for a (possibly tool-laden) conversation, with tools stripped.
-    `exclude` skips models already used (e.g. the tool-loop driver). Single round."""
+    `models` overrides the default PROPOSERS; `exclude` skips models already used
+    (e.g. the tool-loop driver). Single round."""
     skip = set(exclude or [])
+    base = models if models is not None else config.PROPOSERS
     sanitized = _sanitize_for_panel(messages)
-    members = [p for p in config.PROPOSERS if p in providers.MODELS and p not in skip]
+    members = [p for p in base if p in providers.MODELS and p not in skip]
     if not members:
         return []
     results = await asyncio.gather(*[_propose(k, sanitized) for k in members])
@@ -139,3 +144,90 @@ async def run_moa_stream(messages: List[dict]) -> AsyncIterator[str]:
         config.AGGREGATOR_MAX_TOKENS, config.AGGREGATOR_REASONING,
     ):
         yield delta
+
+
+# --------------------------------------------------------------------------- #
+# "m3judge" mode: M3 drives tools, judge gates each next-step, 3-outcome finals
+# --------------------------------------------------------------------------- #
+def _last_tool_result(messages: List[dict]) -> str:
+    for m in reversed(messages):
+        if m.get("role") == "tool":
+            c = m.get("content")
+            if isinstance(c, list):
+                c = " ".join(p.get("text", "") for p in c if isinstance(p, dict))
+            return c or ""
+    return ""
+
+
+def _calls_desc(tool_calls: list) -> str:
+    return "; ".join(
+        f"{tc.get('function', {}).get('name', '?')}({tc.get('function', {}).get('arguments', '')})"
+        for tc in (tool_calls or [])
+    )
+
+
+async def summarize_request(messages: List[dict]) -> str:
+    """≤100-word summary of the task, used as compact judge input."""
+    try:
+        msgs = [{"role": "system", "content": config.SUMMARY_SYSTEM}, *_sanitize_for_panel(messages)]
+        return (await providers.complete(config.MOA_SUMMARIZER, msgs, 0.3, 400, "minimal")).strip()
+    except Exception as e:  # noqa: BLE001
+        log.warning("summary failed: %s", e)
+        return ""
+
+
+async def judge_review(summary: str, messages: List[dict], tool_calls: list) -> Tuple[bool, str]:
+    """Judge confirms M3's next tool call, given the FULL conversation for context.
+    Returns (approve, reason). Defaults to approve on any failure so it never blocks."""
+    sys_msg = {"role": "system", "content": config.JUDGE_REVIEW_SYSTEM.format(summary=summary or "(none)")}
+    ask = {"role": "user", "content": (
+        f"The agent now proposes this NEXT tool call: {_calls_desc(tool_calls)}\n"
+        "Respond with the JSON verdict now.")}
+    try:
+        raw = await providers.complete(
+            config.AGGREGATOR, [sys_msg, *_sanitize_for_panel(messages), ask], 0.0, 800, "minimal")
+        m = re.search(r"\{.*\}", raw, re.DOTALL)
+        if m:
+            obj = json.loads(m.group(0))
+            return bool(obj.get("approve", True)), str(obj.get("reason", ""))[:300]
+    except Exception as e:  # noqa: BLE001
+        log.warning("judge_review failed (defaulting approve): %s", e)
+    return True, ""
+
+
+def inject_rejection(body: dict, tool_calls: list, reason: str) -> dict:
+    note = {"role": "user", "content": (
+        f"[Reviewer feedback] Your proposed next action — {_calls_desc(tool_calls)} — was rejected. "
+        f"Reason: {reason}. Reconsider and choose a better next step.")}
+    msgs = list(body.get("messages") or [])
+    return {**body, "messages": msgs + [note]}
+
+
+def build_3outcome_messages(summary: str, m3_answer: str, others: List[str]) -> List[dict]:
+    blocks = [f"[Candidate A — strongest model]\n{m3_answer}"]
+    for i, o in enumerate(others):
+        blocks.append(f"[Candidate {chr(66 + i)}]\n{o}")
+    sys = (f"{config.SYNTH_3OUTCOME_SYSTEM}\n\nTask summary:\n{summary or '(none)'}\n\n"
+           + "\n\n".join(blocks))
+    return [{"role": "system", "content": sys},
+            {"role": "user", "content": "Produce the final answer for the task."}]
+
+
+async def m3judge_decide(body: dict, messages: List[dict]) -> dict:
+    """M3 proposes the next step; judge gates tool calls (reject->rethink loop).
+    Returns {"type":"tool", message, finish} or {"type":"final", summary, m3_answer}."""
+    summary = await summarize_request(messages)
+    cur_body = body
+    for rnd in range(config.MOA_JUDGE_ROUNDS + 1):
+        proposal = await providers.forward_chat_json(config.MOA_STRONG, cur_body)
+        choice = proposal["choices"][0]
+        msg = choice["message"]
+        if not msg.get("tool_calls"):
+            return {"type": "final", "summary": summary, "m3_answer": msg.get("content") or "", "rounds": rnd}
+        approve, reason = await judge_review(summary, messages, msg["tool_calls"])
+        if approve or rnd >= config.MOA_JUDGE_ROUNDS:
+            return {"type": "tool", "message": msg, "finish": choice.get("finish_reason") or "tool_calls",
+                    "approved": approve, "rounds": rnd}
+        log.info("m3judge: rejected M3 step (round %d): %s", rnd + 1, reason)
+        cur_body = inject_rejection(body, msg["tool_calls"], reason)
+    return {"type": "final", "summary": summary, "m3_answer": "", "rounds": config.MOA_JUDGE_ROUNDS}

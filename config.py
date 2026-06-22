@@ -41,6 +41,12 @@ AGGREGATOR_REASONING = os.getenv("MOA_AGGREGATOR_REASONING", "medium")
 #                   inside the loop, matching how OpenRouter Fusion behaves.
 #   "panel"       = run the panel every turn and let the judge stream WITH tools
 #                   (judge-heavy: spends judge tokens on every step).
+#   "m3judge"     = M3 (strongest) drives tools. On the first step M3 acts alone;
+#                   after each tool result the judge reviews M3's next tool call and
+#                   either approves it or rejects-with-reason (M3 rethinks, up to
+#                   MOA_JUDGE_ROUNDS). Final answers run a flash request-summary +
+#                   3 panel outputs through a 3-outcome judge (use M3 as-is /
+#                   M3 + supplements / judge writes its own). Performance-first.
 #   "passthrough" = straight to the judge, no panel (single-model, judge-heavy).
 TOOL_MODE = os.getenv("MOA_TOOL_MODE", "driver")
 # Cheap model that drives the tool/reasoning loop in "driver" mode.
@@ -48,6 +54,42 @@ MOA_DRIVER = os.getenv("MOA_DRIVER", "deepseek-v4-flash")
 # Panel mode: cap each injected draft (the judge already has the full conversation,
 # so full drafts just balloon its input). 0 = no trim.
 PANEL_DRAFT_MAX_CHARS = int(os.getenv("MOA_DRAFT_MAX_CHARS", "1500"))
+
+# --- "m3judge" mode ----------------------------------------------------------
+# Strongest model; drives tools. Must be OpenAI-protocol (so it can emit tool
+# calls) -> MiniMax's OpenAI-compatible endpoint (direct, uses your MiniMax key).
+MOA_STRONG = os.getenv("MOA_STRONG", "minimax-m3-oai")
+MOA_SUMMARIZER = os.getenv("MOA_SUMMARIZER", "deepseek-v4-flash")
+# The "other two" panel models used (with M3) in 3-outcome final synthesis.
+MOA_PANEL_OTHERS = [m.strip() for m in os.getenv("MOA_PANEL_OTHERS", "mimo-v2.5,deepseek-v4-flash").split(",") if m.strip()]
+MOA_JUDGE_ROUNDS = int(os.getenv("MOA_JUDGE_ROUNDS", "2"))    # max reject->rethink rounds
+
+SUMMARY_SYSTEM = (
+    "Summarize the user's current task/request in 100 words or fewer. Capture the "
+    "goal and key constraints. Output only the summary, no preamble."
+)
+JUDGE_REVIEW_SYSTEM = (
+    "You are a strict reviewer for an AI agent's tool use.\n\n"
+    "Task summary:\n{summary}\n\n"
+    "You will be shown the conversation so far, then the agent's PROPOSED next tool "
+    "call. Approve it only if it is a correct, sound, non-redundant next step toward "
+    "the task. Reject (with a one-sentence reason) only if it is genuinely premature, "
+    "wrong, redundant, or a clearly better step exists. When in doubt, approve. "
+    "Respond with ONLY compact JSON: "
+    '{{"approve": true|false, "reason": "<one short sentence>"}}.'
+)
+SYNTH_3OUTCOME_SYSTEM = (
+    "You are the judge. You are given a task summary and candidate answers; "
+    "Candidate A comes from the strongest model. Choose the best strategy and "
+    "output ONLY the final answer:\n"
+    "1. If A is fully correct and complete, output A unchanged.\n"
+    "2. If A is good but the others add correct, missing value, use A as the base "
+    "and merge in those supplements.\n"
+    "3. If all candidates are inadequate or wrong, ignore them and write your own "
+    "correct answer.\n"
+    "Never mention the candidates, the strategy, or your reasoning. Use clear "
+    "Markdown. Output only the final answer."
+)
 
 PANEL_TOOL_HINT = (
     "Below are reference draft responses from several other AI models for the "

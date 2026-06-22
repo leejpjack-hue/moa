@@ -159,11 +159,95 @@ async def _driver_stream(body, messages, cid, created, model_name, ntools, promp
     yield "data: [DONE]\n\n"
 
 
+async def _m3judge_stream(body, messages, cid, created, model_name, ntools, prompt):
+    """Streaming m3judge: M3 proposes the next step, judge gates tool calls
+    (reject->rethink), final answers get 3-outcome synthesis."""
+    yield _sse_chunk(cid, created, model_name, role="assistant")
+
+    result = None
+    async for kind, val in _with_heartbeats(moa.m3judge_decide(body, messages)):
+        if kind == "hb":
+            yield HEARTBEAT
+        else:
+            result = val
+
+    if result["type"] == "tool":
+        log.info("route=M3-JUDGE approved=%s rounds=%d tools=%d stream=True prompt=%r",
+                 result.get("approved"), result.get("rounds"), ntools, prompt)
+        m = result["message"]
+        if m.get("content"):
+            yield _sse_chunk(cid, created, model_name, content=m["content"])
+        yield _sse_chunk(cid, created, model_name, tool_calls=m["tool_calls"])
+        yield _sse_chunk(cid, created, model_name, finish=result["finish"])
+        yield "data: [DONE]\n\n"
+        return
+
+    # final answer -> 3-outcome synthesis
+    others = []
+    async for kind, val in _with_heartbeats(moa.run_panel(messages, models=config.MOA_PANEL_OTHERS)):
+        if kind == "hb":
+            yield HEARTBEAT
+        else:
+            others = val
+    agg = moa.build_3outcome_messages(result["summary"], result["m3_answer"], others)
+    log.info("route=M3-JUDGE-FINAL panel=%d judge=%s stream=True prompt=%r",
+             len(others), config.AGGREGATOR, prompt)
+    try:
+        async for delta in providers.stream(config.AGGREGATOR, agg, config.AGGREGATOR_TEMPERATURE,
+                                            config.AGGREGATOR_MAX_TOKENS, config.AGGREGATOR_REASONING):
+            yield _sse_chunk(cid, created, model_name, content=delta)
+    except Exception as e:  # noqa: BLE001
+        log.exception("m3judge synthesis error")
+        yield _sse_chunk(cid, created, model_name, content=f"\n\n[MOA error: {e}]")
+    yield _sse_chunk(cid, created, model_name, finish="stop")
+    yield "data: [DONE]\n\n"
+
+
+async def _handle_m3judge(body, messages, stream, cid, created, model_name):
+    prompt = _last_user_preview(messages)
+    ntools = len(body.get("tools") or [])
+    post_tool = (messages[-1].get("role") == "tool") if messages else False
+
+    if not post_tool:
+        # first step of a turn: M3 (strongest) acts alone — "for tool use, just use M3"
+        log.info("route=M3-DIRECT model=%s tools=%d stream=%s prompt=%r",
+                 config.MOA_STRONG, ntools, stream, prompt)
+        if stream:
+            return StreamingResponse(providers.forward_chat_stream(config.MOA_STRONG, body),
+                                     media_type="text/event-stream")
+        return JSONResponse(await providers.forward_chat_json(config.MOA_STRONG, body))
+
+    if stream:
+        return StreamingResponse(
+            _m3judge_stream(body, messages, cid, created, model_name, ntools, prompt),
+            media_type="text/event-stream")
+
+    result = await moa.m3judge_decide(body, messages)
+    if result["type"] == "tool":
+        log.info("route=M3-JUDGE approved=%s rounds=%d tools=%d stream=False prompt=%r",
+                 result.get("approved"), result.get("rounds"), ntools, prompt)
+        return JSONResponse({
+            "id": cid, "object": "chat.completion", "created": created, "model": model_name,
+            "choices": [{"index": 0, "message": result["message"], "finish_reason": result["finish"]}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        })
+    others = await moa.run_panel(messages, models=config.MOA_PANEL_OTHERS)
+    agg = moa.build_3outcome_messages(result["summary"], result["m3_answer"], others)
+    log.info("route=M3-JUDGE-FINAL panel=%d judge=%s stream=False prompt=%r",
+             len(others), config.AGGREGATOR, prompt)
+    answer = await providers.complete(config.AGGREGATOR, agg, config.AGGREGATOR_TEMPERATURE,
+                                      config.AGGREGATOR_MAX_TOKENS, config.AGGREGATOR_REASONING)
+    return JSONResponse(_completion_json(cid, created, model_name, answer))
+
+
 async def _handle_tools(body, messages, stream, cid, created, model_name):
     """Route a tool-bearing (agentic) request per config.TOOL_MODE."""
     prompt = _last_user_preview(messages)
     ntools = len(body.get("tools") or [])
     mode = config.TOOL_MODE
+
+    if mode == "m3judge":
+        return await _handle_m3judge(body, messages, stream, cid, created, model_name)
 
     if mode == "driver":
         if stream:
@@ -234,6 +318,7 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     # the judge OUT of the tool loop (Fusion-style), using it only to synthesize
     # final answers.
     if body.get("tools") and providers.supports_passthrough(config.MOA_DRIVER) \
+            and providers.supports_passthrough(config.MOA_STRONG) \
             and providers.supports_passthrough(config.AGGREGATOR):
         return await _handle_tools(body, messages, stream, cid, created, model_name)
 
