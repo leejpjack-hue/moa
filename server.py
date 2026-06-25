@@ -163,41 +163,40 @@ async def _m3judge_stream(body, messages, cid, created, model_name, ntools, prom
     """Streaming m3judge: M3 proposes the next step, judge gates tool calls
     (reject->rethink), final answers get 3-outcome synthesis."""
     yield _sse_chunk(cid, created, model_name, role="assistant")
-
-    result = None
-    async for kind, val in _with_heartbeats(moa.m3judge_decide(body, messages)):
-        if kind == "hb":
-            yield HEARTBEAT
-        else:
-            result = val
-
-    if result["type"] == "tool":
-        log.info("route=M3-JUDGE approved=%s rounds=%d tools=%d stream=True prompt=%r",
-                 result.get("approved"), result.get("rounds"), ntools, prompt)
-        m = result["message"]
-        if m.get("content"):
-            yield _sse_chunk(cid, created, model_name, content=m["content"])
-        yield _sse_chunk(cid, created, model_name, tool_calls=m["tool_calls"])
-        yield _sse_chunk(cid, created, model_name, finish=result["finish"])
-        yield "data: [DONE]\n\n"
-        return
-
-    # final answer -> 3-outcome synthesis
-    others = []
-    async for kind, val in _with_heartbeats(moa.run_panel(messages, models=config.MOA_PANEL_OTHERS)):
-        if kind == "hb":
-            yield HEARTBEAT
-        else:
-            others = val
-    agg = moa.build_3outcome_messages(result["summary"], result["m3_answer"], others)
-    log.info("route=M3-JUDGE-FINAL panel=%d judge=%s stream=True prompt=%r",
-             len(others), config.AGGREGATOR, prompt)
     try:
+        result = None
+        async for kind, val in _with_heartbeats(moa.m3judge_decide(body, messages)):
+            if kind == "hb":
+                yield HEARTBEAT
+            else:
+                result = val
+
+        if result["type"] == "tool":
+            log.info("route=M3-JUDGE approved=%s rounds=%d tools=%d stream=True prompt=%r",
+                     result.get("approved"), result.get("rounds"), ntools, prompt)
+            m = result["message"]
+            if m.get("content"):
+                yield _sse_chunk(cid, created, model_name, content=m["content"])
+            yield _sse_chunk(cid, created, model_name, tool_calls=m["tool_calls"])
+            yield _sse_chunk(cid, created, model_name, finish=result["finish"])
+            yield "data: [DONE]\n\n"
+            return
+
+        # final answer -> 3-outcome synthesis
+        others = []
+        async for kind, val in _with_heartbeats(moa.run_panel(messages, models=config.MOA_PANEL_OTHERS)):
+            if kind == "hb":
+                yield HEARTBEAT
+            else:
+                others = val
+        agg = moa.build_3outcome_messages(result["summary"], result["m3_answer"], others)
+        log.info("route=M3-JUDGE-FINAL panel=%d judge=%s stream=True prompt=%r",
+                 len(others), config.AGGREGATOR, prompt)
         async for delta in providers.stream(config.AGGREGATOR, agg, config.AGGREGATOR_TEMPERATURE,
                                             config.AGGREGATOR_MAX_TOKENS, config.AGGREGATOR_REASONING):
             yield _sse_chunk(cid, created, model_name, content=delta)
     except Exception as e:  # noqa: BLE001
-        log.exception("m3judge synthesis error")
+        log.exception("m3judge stream error")
         yield _sse_chunk(cid, created, model_name, content=f"\n\n[MOA error: {e}]")
     yield _sse_chunk(cid, created, model_name, finish="stop")
     yield "data: [DONE]\n\n"

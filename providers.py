@@ -222,10 +222,11 @@ def supports_passthrough(model_key: str) -> bool:
     return PROVIDERS[provider_of(model_key)]["protocol"] == "openai"
 
 
-async def forward_chat_json(model_key: str, body: dict) -> dict:
+async def forward_chat_json(model_key: str, body: dict, timeout: Optional[float] = None) -> dict:
     """Transparent (non-stream) pass-through of a full chat-completions request —
     preserves tools / tool_choice and returns the upstream response verbatim
-    (including structured tool_calls). Used for agentic/tool turns."""
+    (including structured tool_calls). Used for agentic/tool turns.
+    `timeout` overrides the per-request read timeout (e.g. fail fast to a fallback)."""
     provider, model_id = MODELS[model_key]
     p = PROVIDERS[provider]
     payload = {**body, "model": model_id, "stream": False}
@@ -235,7 +236,8 @@ async def forward_chat_json(model_key: str, body: dict) -> dict:
     last_exc = None
     for attempt in range(3):
         try:
-            r = await _http_client().post(url, json=payload, headers=headers)
+            r = await _http_client().post(url, json=payload, headers=headers,
+                                          timeout=timeout if timeout else httpx.USE_CLIENT_DEFAULT)
             if r.is_error:
                 raise httpx.HTTPStatusError(
                     f"{r.status_code} from {model_id}: {r.text[:1000]}", request=r.request, response=r)
