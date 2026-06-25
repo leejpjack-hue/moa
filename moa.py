@@ -215,12 +215,13 @@ def build_3outcome_messages(summary: str, m3_answer: str, others: List[str]) -> 
 
 async def _propose_with_fallback(body: dict) -> dict:
     """M3 proposes the next step; if it stalls (timeout) or fails, fall back to the
-    fast driver so the agent never hangs/crashes on a slow MiniMax response."""
+    lower/faster MiniMax model so the agent never hangs/crashes."""
     try:
         return await providers.forward_chat_json(config.MOA_STRONG, body, timeout=config.M3_PROPOSE_TIMEOUT)
     except Exception as e:  # noqa: BLE001
-        log.warning("M3 propose failed (%s); falling back to %s", type(e).__name__, config.MOA_DRIVER)
-        return await providers.forward_chat_json(config.MOA_DRIVER, body)
+        log.warning("M3 (%s) propose failed (%s); falling back to %s",
+                    config.MOA_STRONG, type(e).__name__, config.MOA_M3_FALLBACK)
+        return await providers.forward_chat_json(config.MOA_M3_FALLBACK, body, timeout=config.M3_PROPOSE_TIMEOUT)
 
 
 async def m3judge_decide(body: dict, messages: List[dict]) -> dict:

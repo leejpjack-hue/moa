@@ -63,9 +63,11 @@ MOA_SUMMARIZER = os.getenv("MOA_SUMMARIZER", "deepseek-v4-flash")
 # The "other two" panel models used (with M3) in 3-outcome final synthesis.
 MOA_PANEL_OTHERS = [m.strip() for m in os.getenv("MOA_PANEL_OTHERS", "mimo-v2.5,deepseek-v4-flash").split(",") if m.strip()]
 MOA_JUDGE_ROUNDS = int(os.getenv("MOA_JUDGE_ROUNDS", "2"))    # max reject->rethink rounds
-# M3 (MiniMax-direct) can stall on big agentic payloads; if a propose call exceeds
-# this, fall back to the fast driver so the agent keeps moving instead of crashing.
-M3_PROPOSE_TIMEOUT = float(os.getenv("MOA_M3_PROPOSE_TIMEOUT", "75"))
+# M3 (MiniMax-direct) can stall on big agentic payloads. Give it a generous
+# timeout; if a propose call still exceeds it, fall back to MOA_M3_FALLBACK
+# (a lower/faster MiniMax model) so the agent keeps moving instead of crashing.
+M3_PROPOSE_TIMEOUT = float(os.getenv("MOA_M3_PROPOSE_TIMEOUT", "240"))
+MOA_M3_FALLBACK = os.getenv("MOA_M3_FALLBACK", "minimax-m2.7")
 
 SUMMARY_SYSTEM = (
     "Summarize the user's current task/request in 100 words or fewer. Capture the "
