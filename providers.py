@@ -21,6 +21,11 @@ from openai import AsyncOpenAI, BadRequestError
 _RETRY_EXC = (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError,
               httpx.WriteError, httpx.PoolTimeout, httpx.ConnectTimeout)
 
+# OpenCode Go (and some other gateways) reject any temperature except 1 for
+# these reasoning models. Sending 0.3 / 0.7 surfaces:
+#   invalid_request_error invalid temperature: only 1 is allowed for this model
+_TEMP_FIXED_ONE_PREFIXES = ("kimi-k3", "gpt-5.6-luna")
+
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
 TIMEOUT = float(os.getenv("MOA_TIMEOUT", "120"))
@@ -68,15 +73,51 @@ MODELS: Dict[str, Tuple[str, str]] = {
     # Lower/faster MiniMax model — fallback when M3 stalls (same MiniMax key).
     "minimax-m2.7":      ("minimax-oai", os.getenv("MINIMAX_M27_MODEL", "MiniMax-M2.7")),
     "glm-5.2":           ("zai",      os.getenv("GLM_MODEL",            "glm-5.2")),
+    "glm-5.3":           ("zai",      os.getenv("GLM_53_MODEL",         "glm-5.3")),
     "deepseek-v4-pro":   ("opencode", os.getenv("DEEPSEEK_PRO_MODEL",   "deepseek-v4-pro")),
     "deepseek-v4-flash": ("opencode", os.getenv("DEEPSEEK_FLASH_MODEL", "deepseek-v4-flash")),
     "mimo-v2.5":         ("opencode", os.getenv("MIMO_MODEL",           "mimo-v2.5")),
+    "gpt-5.6-luna":      ("opencode", os.getenv("GPT_LUNA_MODEL",       "gpt-5.6-luna")),
+    "mimo-v2.5-pro":     ("opencode", os.getenv("MIMO_PRO_MODEL",       "mimo-v2.5-pro")),
+    "kimi-k2.7-code":    ("opencode", os.getenv("KIMI_CODE_MODEL",      "kimi-k2.7-code")),
+    "kimi-k3":           ("opencode", os.getenv("KIMI_K3_MODEL",        "kimi-k3")),
     "qwen3.7-plus":      ("opencode", os.getenv("QWEN_MODEL",           "qwen3.7-plus")),
 }
 
 
 def provider_of(model_key: str) -> str:
     return MODELS[model_key][0]
+
+
+def _upstream_id(model_key: str) -> str:
+    return MODELS[model_key][1] if model_key in MODELS else model_key
+
+
+def _temperature_locked_to_one(model_key: str) -> bool:
+    ident = f"{model_key} {_upstream_id(model_key)}".lower()
+    return any(p in ident for p in _TEMP_FIXED_ONE_PREFIXES)
+
+
+def _coerce_temperature(model_key: str, temperature: Optional[float]) -> Optional[float]:
+    if temperature is None:
+        return 1.0 if _temperature_locked_to_one(model_key) else None
+    if _temperature_locked_to_one(model_key):
+        return 1.0
+    return temperature
+
+
+def _is_temp_rejected(err: Exception) -> bool:
+    msg = str(err).lower()
+    return "temperature" in msg and ("only 1" in msg or "invalid temperature" in msg)
+
+
+def _apply_locked_temperature(model_key: str, payload: dict) -> dict:
+    """Force temperature=1 on request bodies for models that require it."""
+    if not _temperature_locked_to_one(model_key):
+        return payload
+    out = dict(payload)
+    out["temperature"] = 1
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -179,19 +220,27 @@ async def complete(model_key: str, messages: List[dict], temperature: float,
     """One non-streaming completion, regardless of the upstream protocol.
     `reasoning` sets thinking effort (see _openai_reasoning_extra)."""
     provider, model_id = MODELS[model_key]
+    temperature = _coerce_temperature(model_key, temperature)
     if PROVIDERS[provider]["protocol"] == "anthropic":
         return await _anthropic_complete(provider, model_id, messages, temperature, max_tokens, reasoning)
     client = _openai_client(provider)
     extra = _openai_reasoning_extra(reasoning)
+    kwargs = dict(model=model_id, messages=messages, temperature=temperature, max_tokens=max_tokens)
     try:
         resp = await client.chat.completions.create(
-            model=model_id, messages=messages, temperature=temperature,
-            max_tokens=max_tokens, **({"extra_body": extra} if extra else {}),
+            **kwargs, **({"extra_body": extra} if extra else {}),
         )
-    except BadRequestError:  # provider rejected the thinking flag — retry plain
-        resp = await client.chat.completions.create(
-            model=model_id, messages=messages, temperature=temperature, max_tokens=max_tokens,
-        )
+    except BadRequestError as e:
+        if _is_temp_rejected(e) and temperature != 1.0:
+            kwargs["temperature"] = 1.0
+            resp = await client.chat.completions.create(
+                **kwargs, **({"extra_body": extra} if extra else {}),
+            )
+        elif extra:
+            # provider rejected the thinking flag — retry plain
+            resp = await client.chat.completions.create(**kwargs)
+        else:
+            raise
     return (resp.choices[0].message.content or "").strip()
 
 
@@ -199,20 +248,28 @@ async def stream(model_key: str, messages: List[dict], temperature: float,
                  max_tokens: int, reasoning: Optional[str] = None) -> AsyncIterator[str]:
     """Stream content deltas. Anthropic upstreams fall back to one full chunk."""
     provider, model_id = MODELS[model_key]
+    temperature = _coerce_temperature(model_key, temperature)
     if PROVIDERS[provider]["protocol"] == "anthropic":
         yield await _anthropic_complete(provider, model_id, messages, temperature, max_tokens, reasoning)
         return
     client = _openai_client(provider)
     extra = _openai_reasoning_extra(reasoning)
+    kwargs = dict(model=model_id, messages=messages, temperature=temperature,
+                  max_tokens=max_tokens, stream=True)
     try:
         s = await client.chat.completions.create(
-            model=model_id, messages=messages, temperature=temperature,
-            max_tokens=max_tokens, stream=True, **({"extra_body": extra} if extra else {}),
+            **kwargs, **({"extra_body": extra} if extra else {}),
         )
-    except BadRequestError:
-        s = await client.chat.completions.create(
-            model=model_id, messages=messages, temperature=temperature, max_tokens=max_tokens, stream=True,
-        )
+    except BadRequestError as e:
+        if _is_temp_rejected(e) and temperature != 1.0:
+            kwargs["temperature"] = 1.0
+            s = await client.chat.completions.create(
+                **kwargs, **({"extra_body": extra} if extra else {}),
+            )
+        elif extra:
+            s = await client.chat.completions.create(**kwargs)
+        else:
+            raise
     async for chunk in s:
         if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
             yield chunk.choices[0].delta.content
@@ -231,7 +288,7 @@ async def forward_chat_json(model_key: str, body: dict, timeout: Optional[float]
     `timeout` overrides the per-request read timeout (e.g. fail fast to a fallback)."""
     provider, model_id = MODELS[model_key]
     p = PROVIDERS[provider]
-    payload = {**body, "model": model_id, "stream": False}
+    payload = _apply_locked_temperature(model_key, {**body, "model": model_id, "stream": False})
     payload.pop("stream_options", None)  # only valid with stream=true; we force stream off here
     headers = {"Authorization": f"Bearer {p['token']}", "Content-Type": "application/json"}
     url = f"{p['base_url']}/chat/completions"
@@ -255,7 +312,7 @@ async def forward_chat_stream(model_key: str, body: dict) -> AsyncIterator[bytes
     tool_call deltas reach the client intact."""
     provider, model_id = MODELS[model_key]
     p = PROVIDERS[provider]
-    payload = {**body, "model": model_id, "stream": True}
+    payload = _apply_locked_temperature(model_key, {**body, "model": model_id, "stream": True})
     headers = {"Authorization": f"Bearer {p['token']}", "Content-Type": "application/json"}
     url = f"{p['base_url']}/chat/completions"
     last_exc = None
