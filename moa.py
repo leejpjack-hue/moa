@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 from typing import AsyncIterator, List, Optional, Tuple
 
 import config
@@ -147,7 +146,7 @@ async def run_moa_stream(messages: List[dict]) -> AsyncIterator[str]:
 
 
 # --------------------------------------------------------------------------- #
-# "m3judge" mode: M3 drives tools, judge gates each next-step, 3-outcome finals
+# "m3judge" mode: M3 drives tools, Jev gates each next-step, 3-outcome finals
 # --------------------------------------------------------------------------- #
 def _last_tool_result(messages: List[dict]) -> str:
     for m in reversed(messages):
@@ -176,23 +175,73 @@ async def summarize_request(messages: List[dict]) -> str:
         return ""
 
 
-async def judge_review(summary: str, messages: List[dict], tool_calls: list) -> Tuple[bool, str]:
-    """Judge confirms M3's next tool call, given the FULL conversation for context.
-    Returns (approve, reason). Defaults to approve on any failure so it never blocks."""
-    sys_msg = {"role": "system", "content": config.JUDGE_REVIEW_SYSTEM.format(summary=summary or "(none)")}
-    ask = {"role": "user", "content": (
-        f"The agent now proposes this NEXT tool call: {_calls_desc(tool_calls)}\n"
-        "Respond with the JSON verdict now.")}
+def _clip(text: str, n: int) -> str:
+    text = text or ""
+    if len(text) <= n:
+        return text
+    return text[:n].rstrip() + " …[truncated]"
+
+
+def build_jev_review_state(summary: str, messages: List[dict], tool_calls: list) -> dict:
+    """Structured state for one Jev review. Oldest turns drop first if it is large."""
+    conv = [
+        {"role": m.get("role") or "user", "text": _clip(m.get("content") or "", 4000)}
+        for m in _sanitize_for_panel(messages)
+    ]
+    calls = []
+    for tc in tool_calls or []:
+        fn = tc.get("function") or {}
+        args = fn.get("arguments") or ""
+        if not isinstance(args, str):
+            args = json.dumps(args, ensure_ascii=False)
+        calls.append({"name": fn.get("name") or "?", "arguments": _clip(args, 4000)})
+    state = {
+        "task_summary": _clip(summary or "", 1500),
+        "conversation": conv,
+        "proposed_next_tool_calls": calls,
+    }
+    while conv and len(json.dumps(state, ensure_ascii=False)) > config.JEV_STATE_CHAR_BUDGET:
+        conv.pop(0)
+        state["conversation"] = conv
+    return state
+
+
+def verdict_from_jev(answers: dict, approve_min: float) -> Tuple[bool, str]:
+    """Map Jev's typed answers to (approve, reason). Missing answers approve."""
+    sound = (answers or {}).get("sound_next_step") or {}
     try:
-        raw = await providers.complete(
-            config.AGGREGATOR, [sys_msg, *_sanitize_for_panel(messages), ask], 0.0, 800, "minimal")
-        m = re.search(r"\{.*\}", raw, re.DOTALL)
-        if m:
-            obj = json.loads(m.group(0))
-            return bool(obj.get("approve", True)), str(obj.get("reason", ""))[:300]
+        noul = float(sound.get("noul", 1.0))
+    except (TypeError, ValueError):
+        noul = 1.0
+    defect = str(((answers or {}).get("defect") or {}).get("choice") or "none")
+    if noul >= approve_min:
+        return True, ""
+    reason = config.JEV_DEFECT_REASONS.get(defect, config.JEV_DEFECT_REASONS["none"])
+    return False, reason
+
+
+async def judge_review(summary: str, messages: List[dict], tool_calls: list) -> Tuple[bool, str]:
+    """Jev confirms M3's next tool call. Returns (approve, reason).
+
+    Fail-open: a missing key or an API error approves, so a Jev outage never
+    stalls the agent. Final-answer synthesis still uses the LLM aggregator.
+    """
+    state = build_jev_review_state(summary, messages, tool_calls)
+    try:
+        data = await providers.jev_systemone(state, config.JEV_REVIEW_QUESTIONS, config.JEV_MODEL)
+        approve, reason = verdict_from_jev(data.get("answers") or {}, config.JEV_APPROVE_MIN)
+        sound = (data.get("answers") or {}).get("sound_next_step") or {}
+        log.info(
+            "jev review model=%s noul=%s approve=%s calls=%s",
+            data.get("model") or config.JEV_MODEL,
+            sound.get("noul"),
+            approve,
+            _calls_desc(tool_calls)[:200],
+        )
+        return approve, reason
     except Exception as e:  # noqa: BLE001
-        log.warning("judge_review failed (defaulting approve): %s", e)
-    return True, ""
+        log.warning("jev review failed (defaulting approve): %s", e)
+        return True, ""
 
 
 def inject_rejection(body: dict, tool_calls: list, reason: str) -> dict:
@@ -225,7 +274,7 @@ async def _propose_with_fallback(body: dict) -> dict:
 
 
 async def m3judge_decide(body: dict, messages: List[dict]) -> dict:
-    """M3 proposes the next step; judge gates tool calls (reject->rethink loop).
+    """M3 proposes the next step; Jev gates tool calls (reject->rethink loop).
     Returns {"type":"tool", message, finish} or {"type":"final", summary, m3_answer}."""
     summary = await summarize_request(messages)
     cur_body = body

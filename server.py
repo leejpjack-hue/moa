@@ -160,7 +160,7 @@ async def _driver_stream(body, messages, cid, created, model_name, ntools, promp
 
 
 async def _m3judge_stream(body, messages, cid, created, model_name, ntools, prompt):
-    """Streaming m3judge: M3 proposes the next step, judge gates tool calls
+    """Streaming m3judge: M3 proposes the next step, Jev gates tool calls
     (reject->rethink), final answers get 3-outcome synthesis."""
     yield _sse_chunk(cid, created, model_name, role="assistant")
     try:
@@ -172,8 +172,8 @@ async def _m3judge_stream(body, messages, cid, created, model_name, ntools, prom
                 result = val
 
         if result["type"] == "tool":
-            log.info("route=M3-JUDGE approved=%s rounds=%d tools=%d stream=True prompt=%r",
-                     result.get("approved"), result.get("rounds"), ntools, prompt)
+            log.info("route=M3-JUDGE reviewer=%s approved=%s rounds=%d tools=%d stream=True prompt=%r",
+                     config.JEV_MODEL, result.get("approved"), result.get("rounds"), ntools, prompt)
             m = result["message"]
             if m.get("content"):
                 yield _sse_chunk(cid, created, model_name, content=m["content"])
@@ -223,8 +223,8 @@ async def _handle_m3judge(body, messages, stream, cid, created, model_name):
 
     result = await moa.m3judge_decide(body, messages)
     if result["type"] == "tool":
-        log.info("route=M3-JUDGE approved=%s rounds=%d tools=%d stream=False prompt=%r",
-                 result.get("approved"), result.get("rounds"), ntools, prompt)
+        log.info("route=M3-JUDGE reviewer=%s approved=%s rounds=%d tools=%d stream=False prompt=%r",
+                 config.JEV_MODEL, result.get("approved"), result.get("rounds"), ntools, prompt)
         return JSONResponse({
             "id": cid, "object": "chat.completion", "created": created, "model": model_name,
             "choices": [{"index": 0, "message": result["message"], "finish_reason": result["finish"]}],

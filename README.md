@@ -101,9 +101,15 @@ python bench.py run --proposer-reasoning low --agg-reasoning high
 or in `.env`: `MOA_PROPOSER_REASONING`, `MOA_AGGREGATOR_REASONING`,
 `MOA_PROPOSER_MAX_TOKENS`, `MOA_AGGREGATOR_MAX_TOKENS`.
 
-> Two roles called "judge": the **aggregator-judge** synthesizes the final answer
+> Two LLM roles called "judge": the **aggregator-judge** synthesizes the final answer
 > (thinks hard); the **scoring-judge** in `bench.py` only emits a 1–10 verdict
 > (thinking off, for reliable JSON). Different jobs.
+>
+> Tool-call review in `m3judge` mode is not either of those. After each tool result,
+> [Jev](https://docs.typesafe.ai/models) (`JEV_MODEL`, default `jev-latest`) approves
+> or rejects M3's next tool call via `POST /v1/systemone`. Set `TYPESAFE_API_KEY`.
+> A missing key or an API error fails open (the call is approved). Final answers
+> still go through `MOA_AGGREGATOR`.
 
 ## Proxy — serve the winning combination
 

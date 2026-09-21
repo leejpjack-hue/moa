@@ -213,6 +213,52 @@ async def _anthropic_complete(provider: str, model_id: str, messages: List[dict]
 
 
 # ---------------------------------------------------------------------------
+# TypeSafe / Jev — typed decisions, not chat completions.
+# POST {TYPESAFE_BASE_URL}/v1/systemone
+# ---------------------------------------------------------------------------
+async def jev_systemone(state, questions: dict, model: Optional[str] = None) -> dict:
+    """Evaluate `state` with Jev. Returns the raw systemone JSON body.
+
+    Retries 429 / 529 and transient connection errors. Raises if the key is
+    missing or the request still fails — callers decide the fail-open policy.
+    """
+    key = os.getenv("TYPESAFE_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("TYPESAFE_API_KEY is not set")
+    base = os.getenv("TYPESAFE_BASE_URL", "https://api.typesafe.ai").rstrip("/")
+    model_id = model or os.getenv("JEV_MODEL", "jev-latest")
+    payload = {"state": state, "model": model_id, "questions": questions}
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    client = _http_client()
+    delay = 0.4
+    last_exc: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            r = await client.post(
+                f"{base}/v1/systemone", json=payload, headers=headers, timeout=30.0,
+            )
+        except _RETRY_EXC as e:
+            last_exc = e
+            await asyncio.sleep(delay)
+            delay *= 2
+            continue
+        if r.status_code in (429, 529) and attempt < 2:
+            wait = delay
+            retry_after = r.headers.get("retry-after")
+            if retry_after:
+                try:
+                    wait = min(float(retry_after), 8.0)
+                except ValueError:
+                    pass
+            await asyncio.sleep(wait)
+            delay *= 2
+            continue
+        r.raise_for_status()
+        return r.json()
+    raise last_exc or RuntimeError("Jev request failed")
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 async def complete(model_key: str, messages: List[dict], temperature: float,

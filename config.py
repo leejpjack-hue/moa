@@ -42,11 +42,11 @@ AGGREGATOR_REASONING = os.getenv("MOA_AGGREGATOR_REASONING", "medium")
 #   "panel"       = run the panel every turn and let the judge stream WITH tools
 #                   (judge-heavy: spends judge tokens on every step).
 #   "m3judge"     = M3 (strongest) drives tools. On the first step M3 acts alone;
-#                   after each tool result the judge reviews M3's next tool call and
-#                   either approves it or rejects-with-reason (M3 rethinks, up to
-#                   MOA_JUDGE_ROUNDS). Final answers run a flash request-summary +
-#                   3 panel outputs through a 3-outcome judge (use M3 as-is /
-#                   M3 + supplements / judge writes its own). Performance-first.
+#                   after each tool result Jev (TypeSafe) reviews M3's next tool call
+#                   and either approves it or rejects-with-reason (M3 rethinks, up to
+#                   MOA_JUDGE_ROUNDS). Final answers still run a flash request-summary +
+#                   3 panel outputs through the LLM aggregator (use M3 as-is /
+#                   M3 + supplements / aggregator writes its own). Performance-first.
 #   "passthrough" = straight to the judge, no panel (single-model, judge-heavy).
 TOOL_MODE = os.getenv("MOA_TOOL_MODE", "driver")
 # Cheap model that drives the tool/reasoning loop in "driver" mode.
@@ -73,16 +73,60 @@ SUMMARY_SYSTEM = (
     "Summarize the user's current task/request in 100 words or fewer. Capture the "
     "goal and key constraints. Output only the summary, no preamble."
 )
-JUDGE_REVIEW_SYSTEM = (
-    "You are a strict reviewer for an AI agent's tool use.\n\n"
-    "Task summary:\n{summary}\n\n"
-    "You will be shown the conversation so far, then the agent's PROPOSED next tool "
-    "call. Approve it only if it is a correct, sound, non-redundant next step toward "
-    "the task. Reject (with a one-sentence reason) only if it is genuinely premature, "
-    "wrong, redundant, or a clearly better step exists. When in doubt, approve. "
-    "Respond with ONLY compact JSON: "
-    '{{"approve": true|false, "reason": "<one short sentence>"}}.'
-)
+# Tool-call review is Jev (TypeSafe System One), not the LLM aggregator.
+# POST https://api.typesafe.ai/v1/systemone — typed decisions, no generated text.
+# https://docs.typesafe.ai/api
+TYPESAFE_API_KEY = os.getenv("TYPESAFE_API_KEY", "")
+TYPESAFE_BASE_URL = os.getenv("TYPESAFE_BASE_URL", "https://api.typesafe.ai").rstrip("/")
+JEV_MODEL = os.getenv("JEV_MODEL", "jev-latest")
+# Approve when P(sound next step) is at least this. The question's criteria already
+# count uncertain cases as yes, so 0.5 rejects only a genuine no.
+JEV_APPROVE_MIN = float(os.getenv("JEV_APPROVE_MIN", "0.5"))
+# Keep the review state under Jev's 32k-token state budget (~4 chars/token).
+JEV_STATE_CHAR_BUDGET = int(os.getenv("JEV_STATE_CHAR_BUDGET", "80000"))
+
+# One call, two questions. `sound_next_step` is the gate. `defect` supplies the
+# one-line reason the rethink loop hands back to M3. Question ids are local.
+JEV_REVIEW_QUESTIONS = {
+    "sound_next_step": {
+        "type": "noul",
+        "instructions": (
+            "Is `proposed_next_tool_calls` a correct, sound, non-redundant next step "
+            "toward `task_summary`, given `conversation`?"
+        ),
+        "criteria": {
+            "true": (
+                "It advances the task and is not redundant with work already done. "
+                "If it is unclear whether a better step exists, answer yes."
+            ),
+            "false": (
+                "It is genuinely premature, the wrong tool or arguments, redundant "
+                "with a step that already succeeded, or a clearly better next step exists."
+            ),
+        },
+    },
+    "defect": {
+        "type": "choice",
+        "instructions": (
+            "If `proposed_next_tool_calls` has a real problem, which one? "
+            "Pick none when the step is acceptable or only uncertain."
+        ),
+        "criteria": {
+            "none": "No clear defect. The step is acceptable, or it is only uncertain.",
+            "premature": "A required earlier step has not been done yet.",
+            "wrong": "The call is the wrong tool or the wrong arguments for the task.",
+            "redundant": "This call repeats a step that already succeeded.",
+            "better_step": "A specific better next step is obvious from the conversation.",
+        },
+    },
+}
+JEV_DEFECT_REASONS = {
+    "none": "The proposed tool call is not a sound next step.",
+    "premature": "The proposed tool call is premature: a required earlier step is missing.",
+    "wrong": "The proposed tool call uses the wrong tool or the wrong arguments.",
+    "redundant": "The proposed tool call repeats a step that already succeeded.",
+    "better_step": "A clearly better next step exists than the proposed tool call.",
+}
 SYNTH_3OUTCOME_SYSTEM = (
     "You are the judge. You are given a task summary and candidate answers; "
     "Candidate A comes from the strongest model. Choose the best strategy and "
