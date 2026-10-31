@@ -327,12 +327,56 @@ def _merge_reasoning(payload: dict, reasoning: Optional[str],
     return out
 
 
+def _textify_content(content) -> str:
+    """Flatten multimodal content blocks to plain text for text-only upstreams.
+
+    z.ai GLM and MiniMax Anthropic reject image_url / non-text parts with HTTP 400.
+    OpenCode Haiku also frequently fails image decode. complete()/stream() always
+    textify; forward_chat_* keep the original body for vision-capable drivers.
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+                continue
+            if not isinstance(block, dict):
+                parts.append(str(block))
+                continue
+            btype = block.get("type")
+            if btype in ("text", "input_text") or ("text" in block and btype is None):
+                parts.append(str(block.get("text") or ""))
+            elif btype in ("image_url", "image", "input_image"):
+                parts.append("[image]")
+            elif btype == "input_file":
+                parts.append("[file]")
+            elif "text" in block:
+                parts.append(str(block.get("text") or ""))
+        return "\n".join(p for p in parts if p)
+    return str(content)
+
+
+def _text_only_messages(messages: List[dict]) -> List[dict]:
+    out: List[dict] = []
+    for m in messages:
+        nm = dict(m)
+        if "content" in nm:
+            nm["content"] = _textify_content(nm.get("content"))
+        out.append(nm)
+    return out
+
+
 def _split_system(messages: List[dict]) -> Tuple[str, List[dict]]:
     system = "\n\n".join(
-        m["content"] for m in messages if m.get("role") == "system" and m.get("content")
+        _textify_content(m["content"])
+        for m in messages if m.get("role") == "system" and m.get("content")
     )
     conv = [
-        {"role": m["role"], "content": m["content"]}
+        {"role": m["role"], "content": _textify_content(m.get("content"))}
         for m in messages
         if m.get("role") in ("user", "assistant")
     ]
@@ -433,6 +477,7 @@ async def complete(model_key: str, messages: List[dict], temperature: float,
     provider, model_id = MODELS[model_key]
     temperature = _coerce_temperature(model_key, temperature)
     max_tokens = _clamp_max_tokens(model_key, max_tokens)
+    messages = _text_only_messages(messages)
     if PROVIDERS[provider]["protocol"] == "anthropic":
         return await _anthropic_complete(provider, model_id, messages, temperature, max_tokens, reasoning)
     client = _openai_client(provider)
@@ -465,6 +510,7 @@ async def stream(model_key: str, messages: List[dict], temperature: float,
     provider, model_id = MODELS[model_key]
     temperature = _coerce_temperature(model_key, temperature)
     max_tokens = _clamp_max_tokens(model_key, max_tokens)
+    messages = _text_only_messages(messages)
     if PROVIDERS[provider]["protocol"] == "anthropic":
         yield await _anthropic_complete(provider, model_id, messages, temperature, max_tokens, reasoning)
         return

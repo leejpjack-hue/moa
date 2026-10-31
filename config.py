@@ -72,7 +72,8 @@ MOA_M3_FALLBACK = os.getenv("MOA_M3_FALLBACK", "minimax-m2.7")
 DIFFGATE_DRIVER = os.getenv("DIFFGATE_DRIVER", "minimax-m3.1-flash-oai")
 DIFFGATE_PANEL = [m.strip() for m in os.getenv("DIFFGATE_PANEL", "deepseek-v4.1-flash").split(",") if m.strip()]
 DIFFGATE_JUDGE = os.getenv("DIFFGATE_JUDGE", "glm-5.3-flash")
-DIFFGATE_JUDGE2 = os.getenv("DIFFGATE_JUDGE2", "gemini-4-argon")
+# gemini-4-argon on OpenCode Go is frequently 503 "Endpoint is unavailable".
+DIFFGATE_JUDGE2 = os.getenv("DIFFGATE_JUDGE2", "deepseek-v4.1-flash")
 DIFFGATE_DIFFICULTY_MODEL = os.getenv("DIFFGATE_DIFFICULTY_MODEL", "deepseek-v4.1-flash")
 DIFFGATE_THRESHOLD = int(os.getenv("DIFFGATE_THRESHOLD", "6"))
 DIFFGATE_JUDGE_ROUNDS = int(os.getenv("DIFFGATE_JUDGE_ROUNDS", "2"))
