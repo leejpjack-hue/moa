@@ -29,6 +29,11 @@ _RETRY_EXC = (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError,
 #   invalid_request_error invalid temperature: only 1 is allowed for this model
 _TEMP_FIXED_ONE_PREFIXES = ("kimi-k3", "gpt-5.6-luna")
 
+# Per-model output caps (OpenCode Go rejects over-cap max_tokens with HTTP 400).
+_MAX_OUTPUT_TOKENS = {
+    "claude-haiku-5-5": 128_000,
+}
+
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
 TIMEOUT = float(os.getenv("MOA_TIMEOUT", "120"))
@@ -113,6 +118,14 @@ def _coerce_temperature(model_key: str, temperature: Optional[float]) -> Optiona
     if _temperature_locked_to_one(model_key):
         return 1.0
     return temperature
+
+
+def _clamp_max_tokens(model_key: str, max_tokens: int) -> int:
+    ident = f"{model_key} {_upstream_id(model_key)}".lower()
+    for prefix, cap in _MAX_OUTPUT_TOKENS.items():
+        if prefix in ident:
+            return min(int(max_tokens), cap)
+    return int(max_tokens)
 
 
 def _is_temp_rejected(err: Exception) -> bool:
@@ -416,6 +429,7 @@ async def complete(model_key: str, messages: List[dict], temperature: float,
     `reasoning` sets thinking effort (see _openai_reasoning_extra)."""
     provider, model_id = MODELS[model_key]
     temperature = _coerce_temperature(model_key, temperature)
+    max_tokens = _clamp_max_tokens(model_key, max_tokens)
     if PROVIDERS[provider]["protocol"] == "anthropic":
         return await _anthropic_complete(provider, model_id, messages, temperature, max_tokens, reasoning)
     client = _openai_client(provider)
@@ -447,6 +461,7 @@ async def stream(model_key: str, messages: List[dict], temperature: float,
     """Stream content deltas. Anthropic upstreams fall back to one full chunk."""
     provider, model_id = MODELS[model_key]
     temperature = _coerce_temperature(model_key, temperature)
+    max_tokens = _clamp_max_tokens(model_key, max_tokens)
     if PROVIDERS[provider]["protocol"] == "anthropic":
         yield await _anthropic_complete(provider, model_id, messages, temperature, max_tokens, reasoning)
         return
@@ -492,6 +507,8 @@ async def forward_chat_json(model_key: str, body: dict, timeout: Optional[float]
     provider, model_id = MODELS[model_key]
     p = PROVIDERS[provider]
     payload = _apply_locked_temperature(model_key, {**body, "model": model_id, "stream": False})
+    if "max_tokens" in payload and payload["max_tokens"] is not None:
+        payload["max_tokens"] = _clamp_max_tokens(model_key, int(payload["max_tokens"]))
     payload = _merge_reasoning(payload, reasoning, model_key)
     payload.pop("stream_options", None)  # only valid with stream=true; we force stream off here
     headers = _provider_headers(provider)
@@ -519,6 +536,8 @@ async def forward_chat_stream(model_key: str, body: dict,
     provider, model_id = MODELS[model_key]
     p = PROVIDERS[provider]
     payload = _apply_locked_temperature(model_key, {**body, "model": model_id, "stream": True})
+    if "max_tokens" in payload and payload["max_tokens"] is not None:
+        payload["max_tokens"] = _clamp_max_tokens(model_key, int(payload["max_tokens"]))
     payload = _merge_reasoning(payload, reasoning, model_key)
     headers = _provider_headers(provider)
     url = f"{p['base_url']}/chat/completions"

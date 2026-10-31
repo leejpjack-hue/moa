@@ -36,3 +36,8 @@ def test_haiku_uses_effort_only():
     out = providers._merge_reasoning(body, "high", "claude-haiku-5-5")
     assert "thinking" not in out
     assert out["reasoning_effort"] == "high"
+
+
+def test_haiku_max_tokens_clamped():
+    assert providers._clamp_max_tokens("claude-haiku-5-5", 131072) == 128000
+    assert providers._clamp_max_tokens("deepseek-v4-pro", 131072) == 131072
