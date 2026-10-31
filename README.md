@@ -166,7 +166,7 @@ Default reasoning for those keys is **max** for MiniMax M3.1, Deepseek flash V4.
 Set the panel + judge in `.env` (current default = your Fusion-style recipe):
 
 ```
-MOA_PROPOSERS=minimax-m3,mimo-v2.5,deepseek-v4-flash
+MOA_PROPOSERS=minimax-m3.1-flash,claude-haiku-5-5,deepseek-v4.1-flash
 MOA_AGGREGATOR=deepseek-v4-pro
 MOA_PROPOSER_REASONING=minimal     # panel thinks off
 MOA_AGGREGATOR_REASONING=high      # judge thinks hard
