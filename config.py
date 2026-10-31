@@ -47,6 +47,14 @@ AGGREGATOR_REASONING = os.getenv("MOA_AGGREGATOR_REASONING", "medium")
 #                   MOA_JUDGE_ROUNDS). Final answers still run a flash request-summary +
 #                   3 panel outputs through the LLM aggregator (use M3 as-is /
 #                   M3 + supplements / aggregator writes its own). Performance-first.
+#   "diffgate"    = MiniMax M3.1 flash (OpenAI key) drives tools. On the first step
+#                   it acts alone. After each tool result an OpenCode model scores
+#                   difficulty from 1 to 10 once. GLM 5.3 Flash then reviews the next
+#                   tool call as chat JSON, using the same sound-next-step bar as Jev
+#                   and never calling Jev. When the score is greater than
+#                   DIFFGATE_THRESHOLD, Gemini 4 Argon also checks that call plus the
+#                   previous tool step. Both must approve. Final answers still use the
+#                   3-outcome aggregator path (DIFFGATE_PANEL, then AGGREGATOR).
 #   "passthrough" = straight to the judge, no panel (single-model, judge-heavy).
 TOOL_MODE = os.getenv("MOA_TOOL_MODE", "driver")
 # Cheap model that drives the tool/reasoning loop in "driver" mode.
@@ -68,6 +76,20 @@ MOA_JUDGE_ROUNDS = int(os.getenv("MOA_JUDGE_ROUNDS", "2"))    # max reject->reth
 # (a lower/faster MiniMax model) so the agent keeps moving instead of crashing.
 M3_PROPOSE_TIMEOUT = float(os.getenv("MOA_M3_PROPOSE_TIMEOUT", "240"))
 MOA_M3_FALLBACK = os.getenv("MOA_M3_FALLBACK", "minimax-m2.7")
+
+# --- "diffgate" mode ---------------------------------------------------------
+# Own knobs so tuning this mode does not move m3judge. Judge 2 runs only when
+# the scored difficulty is greater than DIFFGATE_THRESHOLD (6 scores one judge).
+# DIFFGATE_DRIVER must be an OpenAI-protocol key. The fallback is not MOA_M3_FALLBACK.
+DIFFGATE_DRIVER = os.getenv("DIFFGATE_DRIVER", "minimax-m3.1-flash-oai")
+DIFFGATE_PANEL = [m.strip() for m in os.getenv("DIFFGATE_PANEL", "deepseek-v4.1-flash").split(",") if m.strip()]
+DIFFGATE_JUDGE = os.getenv("DIFFGATE_JUDGE", "glm-5.3-flash")
+DIFFGATE_JUDGE2 = os.getenv("DIFFGATE_JUDGE2", "gemini-4-argon")
+DIFFGATE_DIFFICULTY_MODEL = os.getenv("DIFFGATE_DIFFICULTY_MODEL", "deepseek-v4-flash")
+DIFFGATE_THRESHOLD = int(os.getenv("DIFFGATE_THRESHOLD", "6"))
+DIFFGATE_JUDGE_ROUNDS = int(os.getenv("DIFFGATE_JUDGE_ROUNDS", "2"))
+DIFFGATE_PROPOSE_TIMEOUT = float(os.getenv("DIFFGATE_PROPOSE_TIMEOUT", "240"))
+DIFFGATE_FALLBACK = os.getenv("DIFFGATE_FALLBACK", "minimax-m3-oai")
 
 SUMMARY_SYSTEM = (
     "Summarize the user's current task/request in 100 words or fewer. Capture the "
