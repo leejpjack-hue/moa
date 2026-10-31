@@ -72,8 +72,6 @@ MODELS: Dict[str, Tuple[str, str]] = {
     "minimax-m3-oai":    ("minimax-oai", os.getenv("MINIMAX_OAI_MODEL", "MiniMax-M3")),
     # Lower/faster MiniMax model — fallback when M3 stalls (same MiniMax key).
     "minimax-m2.7":      ("minimax-oai", os.getenv("MINIMAX_M27_MODEL", "MiniMax-M2.7")),
-    # M3.1 flash twins. Upstream ids are placeholders until `bench.py list-models`
-    # confirms them. Separate env vars so MINIMAX_MODEL / MINIMAX_OAI_MODEL stay put.
     "minimax-m3.1-flash": ("minimax", os.getenv("MINIMAX_M31_FLASH_MODEL", "MiniMax-M3.1-flash")),
     "minimax-m3.1-flash-oai": ("minimax-oai", os.getenv("MINIMAX_M31_FLASH_OAI_MODEL", "MiniMax-M3.1-flash")),
     "glm-5.2":           ("zai",      os.getenv("GLM_MODEL",            "glm-5.2")),
@@ -88,8 +86,6 @@ MODELS: Dict[str, Tuple[str, str]] = {
     "kimi-k2.7-code":    ("opencode", os.getenv("KIMI_CODE_MODEL",      "kimi-k2.7-code")),
     "kimi-k3":           ("opencode", os.getenv("KIMI_K3_MODEL",        "kimi-k3")),
     "qwen3.7-plus":      ("opencode", os.getenv("QWEN_MODEL",           "qwen3.7-plus")),
-    # No Gemini provider in this repo. OpenCode Go is the OpenAI-protocol host
-    # until a live catalog shows a different base. Id is a placeholder.
     "gemini-4-argon":    ("opencode", os.getenv("GEMINI_4_ARGON_MODEL", "gemini-4-argon")),
 }
 
