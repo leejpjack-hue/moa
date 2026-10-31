@@ -22,6 +22,11 @@ wrong base URL returns "insufficient balance". All six models were verified
 generating live on 2026-06-20. `python bench.py list-models` prints the full
 catalog if you want to swap any id in `.env`.
 
+OpenCode Go requires an `x-opencode-session` header on every request (HTTP 400
+`MissingSessionID` without it). The proxy binds one per inbound call — client
+header if present, otherwise a stable hash of the conversation seed — and
+forwards it on all OpenCode upstreams along with `User-Agent: moa-proxy/1.0`.
+
 `minimax-m3.1-flash`, `minimax-m3.1-flash-oai`, `deepseek-v4.1-flash`,
 `glm-5.3-flash`, and `gemini-4-argon` ship with placeholder upstream ids.
 Confirm them with `python bench.py list-models` before a live diffgate run.

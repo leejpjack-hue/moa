@@ -10,7 +10,10 @@ Edit `.env`, never this file, to fix a key / URL / model id.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
+import uuid
+from contextvars import ContextVar
 from typing import AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
@@ -126,6 +129,85 @@ def _apply_locked_temperature(model_key: str, payload: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# OpenCode Go session affinity
+# ---------------------------------------------------------------------------
+# Go returns HTTP 400 MissingSessionID unless every request carries
+# x-opencode-session. Docs also ask for a non-generic User-Agent.
+# https://opencode.ai/v2/docs/console/go/#where-can-i-use-it
+OPENCODE_SESSION_HEADER = "x-opencode-session"
+_OPENCODE_UA = os.getenv("OPENCODE_USER_AGENT", "moa-proxy/1.0")
+_opencode_session: ContextVar[Optional[str]] = ContextVar("opencode_session", default=None)
+
+
+def set_opencode_session(session_id: Optional[str]) -> None:
+    """Bind the session id for this inbound request (and its auxiliary calls)."""
+    _opencode_session.set((session_id or "").strip() or None)
+
+
+def session_id_from_messages(messages: List[dict]) -> str:
+    """Stable opaque id from the conversation seed (first system + first user)."""
+    parts: List[str] = []
+    for role in ("system", "user"):
+        for m in messages:
+            if m.get("role") != role:
+                continue
+            content = m.get("content")
+            if isinstance(content, list):
+                content = "".join(
+                    str(b.get("text", "")) if isinstance(b, dict) else str(b)
+                    for b in content
+                )
+            parts.append(f"{role}:{content or ''}")
+            break
+    seed = "\n".join(parts) if parts else uuid.uuid4().hex
+    digest = hashlib.sha256(seed.encode("utf-8", errors="replace")).hexdigest()[:32]
+    return f"ses_{digest}"
+
+
+def resolve_opencode_session(request_headers: Optional[dict] = None,
+                             messages: Optional[List[dict]] = None) -> str:
+    """Prefer a client-supplied session header, else hash the conversation seed."""
+    if request_headers:
+        for key in (OPENCODE_SESSION_HEADER, "x-session-id", "x-conversation-id"):
+            for hk, hv in request_headers.items():
+                if hk.lower() == key and hv and str(hv).strip():
+                    return str(hv).strip()
+    if messages:
+        return session_id_from_messages(messages)
+    return f"oneshot-{uuid.uuid4().hex[:16]}"
+
+
+def _opencode_session_id() -> str:
+    current = _opencode_session.get()
+    if current:
+        return current
+    # Standalone callers (bench, smoke) with no inbound bind — ephemeral oneshot.
+    return f"oneshot-{uuid.uuid4().hex[:16]}"
+
+
+def _provider_headers(provider: str) -> Dict[str, str]:
+    """Auth + OpenCode-required affinity / UA headers for raw httpx calls."""
+    p = PROVIDERS[provider]
+    headers = {
+        "Authorization": f"Bearer {p['token']}",
+        "Content-Type": "application/json",
+    }
+    if provider == "opencode":
+        headers[OPENCODE_SESSION_HEADER] = _opencode_session_id()
+        headers["User-Agent"] = _OPENCODE_UA
+    return headers
+
+
+def _openai_extra_headers(provider: str) -> Optional[Dict[str, str]]:
+    if provider != "opencode":
+        return None
+    return {
+        OPENCODE_SESSION_HEADER: _opencode_session_id(),
+        "User-Agent": _OPENCODE_UA,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Clients (lazy)
 # ---------------------------------------------------------------------------
 _openai_clients: Dict[str, AsyncOpenAI] = {}
@@ -135,12 +217,17 @@ _http: Optional[httpx.AsyncClient] = None
 def _openai_client(provider: str) -> AsyncOpenAI:
     if provider not in _openai_clients:
         p = PROVIDERS[provider]
-        _openai_clients[provider] = AsyncOpenAI(
+        kwargs: dict = dict(
             base_url=p["base_url"],
             api_key=p["token"] or "sk-noauth",
             timeout=TIMEOUT,
             max_retries=2,
         )
+        if provider == "opencode":
+            # Static UA on the client; session id still goes per-request via
+            # extra_headers because it must stay stable per conversation.
+            kwargs["default_headers"] = {"User-Agent": _OPENCODE_UA}
+        _openai_clients[provider] = AsyncOpenAI(**kwargs)
     return _openai_clients[provider]
 
 
@@ -297,7 +384,10 @@ async def complete(model_key: str, messages: List[dict], temperature: float,
         return await _anthropic_complete(provider, model_id, messages, temperature, max_tokens, reasoning)
     client = _openai_client(provider)
     extra = _openai_reasoning_extra(reasoning)
+    hdr = _openai_extra_headers(provider)
     kwargs = dict(model=model_id, messages=messages, temperature=temperature, max_tokens=max_tokens)
+    if hdr:
+        kwargs["extra_headers"] = hdr
     try:
         resp = await client.chat.completions.create(
             **kwargs, **({"extra_body": extra} if extra else {}),
@@ -326,8 +416,11 @@ async def stream(model_key: str, messages: List[dict], temperature: float,
         return
     client = _openai_client(provider)
     extra = _openai_reasoning_extra(reasoning)
+    hdr = _openai_extra_headers(provider)
     kwargs = dict(model=model_id, messages=messages, temperature=temperature,
                   max_tokens=max_tokens, stream=True)
+    if hdr:
+        kwargs["extra_headers"] = hdr
     try:
         s = await client.chat.completions.create(
             **kwargs, **({"extra_body": extra} if extra else {}),
@@ -365,7 +458,7 @@ async def forward_chat_json(model_key: str, body: dict, timeout: Optional[float]
     payload = _apply_locked_temperature(model_key, {**body, "model": model_id, "stream": False})
     payload = _merge_reasoning(payload, reasoning)
     payload.pop("stream_options", None)  # only valid with stream=true; we force stream off here
-    headers = {"Authorization": f"Bearer {p['token']}", "Content-Type": "application/json"}
+    headers = _provider_headers(provider)
     url = f"{p['base_url']}/chat/completions"
     last_exc = None
     for attempt in range(3):
@@ -391,7 +484,7 @@ async def forward_chat_stream(model_key: str, body: dict,
     p = PROVIDERS[provider]
     payload = _apply_locked_temperature(model_key, {**body, "model": model_id, "stream": True})
     payload = _merge_reasoning(payload, reasoning)
-    headers = {"Authorization": f"Bearer {p['token']}", "Content-Type": "application/json"}
+    headers = _provider_headers(provider)
     url = f"{p['base_url']}/chat/completions"
     last_exc = None
     for attempt in range(3):
