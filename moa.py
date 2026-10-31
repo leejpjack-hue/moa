@@ -291,3 +291,372 @@ async def m3judge_decide(body: dict, messages: List[dict]) -> dict:
         log.info("m3judge: rejected M3 step (round %d): %s", rnd + 1, reason)
         cur_body = inject_rejection(body, msg["tool_calls"], reason)
     return {"type": "final", "summary": summary, "m3_answer": "", "rounds": config.MOA_JUDGE_ROUNDS}
+
+
+# --------------------------------------------------------------------------- #
+# "diffgate" mode: one difficulty score, then an ordered list of chat judges
+# --------------------------------------------------------------------------- #
+_DIFFICULTY_SYSTEM = (
+    "Rate how hard the agent's next tool step is, as an integer from 1 to 10. "
+    "1 is a trivial obvious call. 10 is a step that is easy to get wrong. "
+    'Reply with JSON only, no markdown: {"difficulty": <int>}.'
+)
+
+
+def previous_tool_step(messages: List[dict]) -> Tuple[Optional[dict], List[dict]]:
+    """Nearest completed tool step.
+
+    The last assistant message that has tool_calls, and the tool messages that
+    follow it until the next non-tool role. No such assistant -> (None, []).
+    """
+    idx = None
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            idx = i
+            break
+    if idx is None:
+        return None, []
+    tools: List[dict] = []
+    for m in messages[idx + 1:]:
+        if m.get("role") != "tool":
+            break
+        tools.append(m)
+    return messages[idx], tools
+
+
+def _whole_int(value) -> Optional[int]:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not value.is_integer():
+            return None
+        return int(value)
+    if isinstance(value, str):
+        return _whole_string_int(value.strip())
+    return None
+
+
+def _whole_string_int(raw: str) -> Optional[int]:
+    if not raw:
+        return None
+    if raw[0] == "-":
+        digits = raw[1:]
+        sign = -1
+    else:
+        digits = raw
+        sign = 1
+    if not digits.isdigit():
+        return None
+    return sign * int(digits)
+
+
+def _strip_fences(text: str) -> str:
+    stripped = text.strip()
+    if not stripped.startswith("```"):
+        return stripped
+    lines = stripped.splitlines()
+    if lines and lines[0].startswith("```"):
+        lines = lines[1:]
+    if lines and lines[-1].strip().startswith("```"):
+        lines = lines[:-1]
+    return "\n".join(lines).strip()
+
+
+def _iter_json_dicts(text: str):
+    decoder = json.JSONDecoder()
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] != "{":
+            i += 1
+            continue
+        try:
+            obj, end = decoder.raw_decode(text, i)
+        except json.JSONDecodeError:
+            i += 1
+            continue
+        if isinstance(obj, dict):
+            yield obj
+        i = max(end, i + 1)
+
+
+def _difficulty_from_blob(raw: str) -> Optional[int]:
+    """A score, or None when this blob never claims one.
+
+    An out-of-range claim returns 1 so a later friendlier number cannot turn
+    the second judge on. Clamp would map 100 to 10 and do exactly that.
+    """
+    if not raw:
+        return None
+    whole = _whole_string_int(raw)
+    if whole is not None:
+        return whole if 1 <= whole <= 10 else 1
+    for obj in _iter_json_dicts(raw):
+        if "difficulty" not in obj:
+            continue
+        n = _whole_int(obj.get("difficulty"))
+        if n is None or not 1 <= n <= 10:
+            return 1
+        return n
+    return None
+
+
+def parse_difficulty(text: str) -> int:
+    """1-10 from JSON `{"difficulty": int}` or a bare integer. Else 1."""
+    raw = (text or "").strip()
+    if not raw:
+        return 1
+    for candidate in (raw, _strip_fences(raw)):
+        score = _difficulty_from_blob(candidate)
+        if score is not None:
+            return score
+    return 1
+
+
+def answers_from_judge_text(text: str) -> dict:
+    """Object `verdict_from_jev` already reads. Unreadable text is {} (fail-open)."""
+    for obj in _iter_json_dicts(text or ""):
+        if "sound_next_step" in obj or "defect" in obj:
+            return obj
+        inner = obj.get("answers")
+        if isinstance(inner, dict) and ("sound_next_step" in inner or "defect" in inner):
+            return inner
+    return {}
+
+
+def judges_for_difficulty(difficulty: int, threshold: int, judge: str, judge2: str) -> List[Tuple[str, str]]:
+    """Ordered (kind, model) list. The second judge is present only when difficulty > threshold."""
+    judges = [("sound_next_step", judge)]
+    if difficulty > threshold:
+        judges.append(("previous_step", judge2))
+    return judges
+
+
+def combine_verdicts(verdicts: List[Tuple[bool, str]]) -> Tuple[bool, str]:
+    """All must approve. The rethink note uses the first non-empty reject reason."""
+    rejected = False
+    reason = ""
+    for ok, why in verdicts:
+        if ok:
+            continue
+        rejected = True
+        if not reason and why:
+            reason = why
+    if not rejected:
+        return True, ""
+    return False, reason or config.JEV_DEFECT_REASONS["none"]
+
+
+def _message_text(content) -> str:
+    if isinstance(content, list):
+        return " ".join(p.get("text", "") for p in content if isinstance(p, dict))
+    if content is None:
+        return ""
+    return str(content)
+
+
+def _previous_step_payload(messages: List[dict]) -> Optional[dict]:
+    prev, tools = previous_tool_step(messages)
+    if prev is None:
+        return None
+    calls = []
+    for tc in prev.get("tool_calls") or []:
+        fn = tc.get("function") or {}
+        args = fn.get("arguments") or ""
+        if not isinstance(args, str):
+            args = json.dumps(args, ensure_ascii=False)
+        calls.append({"name": fn.get("name") or "?", "arguments": _clip(args, 4000)})
+    results = [
+        {
+            "tool_call_id": t.get("tool_call_id") or "",
+            "content": _clip(_message_text(t.get("content")), 4000),
+        }
+        for t in tools
+    ]
+    return {"tool_calls": calls, "results": results}
+
+
+def _verdict_json_contract() -> str:
+    return (
+        "Reply with one JSON object and no other text. "
+        '{"sound_next_step": {"noul": <number from 0 to 1>}, '
+        '"defect": {"choice": "none" or "premature" or "wrong" or "redundant" or "better_step"}}. '
+        "noul is how sure you are that the step is sound. "
+        "Use 1 when it is sound or only uncertain. "
+        "Use a number below 0.5 only for a genuine no. "
+        "When noul is at least 0.5, choice must be none."
+    )
+
+
+def _defect_lines() -> List[str]:
+    defect = config.JEV_REVIEW_QUESTIONS["defect"]
+    lines = [defect["instructions"]]
+    for key, text in defect["criteria"].items():
+        lines.append(f"{key}: {text}")
+    return lines
+
+
+def _sound_next_step_system() -> str:
+    sound = config.JEV_REVIEW_QUESTIONS["sound_next_step"]
+    lines = [
+        sound["instructions"],
+        "Yes: " + sound["criteria"]["true"],
+        "No: " + sound["criteria"]["false"],
+        *_defect_lines(),
+        _verdict_json_contract(),
+    ]
+    return "\n".join(lines)
+
+
+def _previous_step_system() -> str:
+    sound = config.JEV_REVIEW_QUESTIONS["sound_next_step"]
+    lines = [
+        "Review the proposed next tool calls and the previous completed tool step together.",
+        "The previous step is the assistant tool calls and the tool results that follow them.",
+        "Approve only when that previous step was correct and the proposed calls are a sound next step.",
+        "The previous step is wrong when its tool or arguments do not fit the task, "
+        "or the results show it failed and the proposal ignores that.",
+        "Proposed calls: " + sound["instructions"],
+        "Yes: " + sound["criteria"]["true"],
+        "No: " + sound["criteria"]["false"],
+        *_defect_lines(),
+        _verdict_json_contract(),
+    ]
+    return "\n".join(lines)
+
+
+def _difficulty_messages(summary: str, messages: List[dict]) -> List[dict]:
+    tail = _sanitize_for_panel(messages)[-8:]
+    clipped = [
+        {"role": m.get("role") or "user", "content": _clip(m.get("content") or "", 1500)}
+        for m in tail
+    ]
+    user = json.dumps(
+        {"task_summary": _clip(summary or "", 1500), "recent_conversation": clipped},
+        ensure_ascii=False,
+    )
+    return [
+        {"role": "system", "content": _DIFFICULTY_SYSTEM},
+        {"role": "user", "content": user},
+    ]
+
+
+def _judge_messages(kind: str, summary: str, messages: List[dict], tool_calls: list) -> List[dict]:
+    payload = {"review_state": build_jev_review_state(summary, messages, tool_calls)}
+    if kind == "previous_step":
+        payload["previous_tool_step"] = _previous_step_payload(messages)
+        system = _previous_step_system()
+    else:
+        system = _sound_next_step_system()
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+    ]
+
+
+async def score_difficulty(summary: str, messages: List[dict], model: str) -> int:
+    """One completion. A bad parse or an API error scores 1, which keeps a single judge."""
+    try:
+        text = await providers.complete(
+            model, _difficulty_messages(summary, messages), 0.0, 256, "minimal",
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("diffgate difficulty failed model=%s (defaulting 1): %s", model, e)
+        return 1
+    score = parse_difficulty(text)
+    log.info("diffgate difficulty model=%s raw=%s score=%s", model, (text or "")[:300], score)
+    return score
+
+
+async def llm_tool_verdict(model: str, summary: str, messages: List[dict], tool_calls: list,
+                           *, kind: str = "sound_next_step") -> Tuple[bool, str]:
+    """Chat JSON mapped through verdict_from_jev. Transport errors approve.
+
+    Judge 2 with no previous tool step approves without a model call, so a
+    broken history cannot stall the agent.
+    """
+    if kind == "previous_step" and previous_tool_step(messages)[0] is None:
+        log.info("diffgate judge2 skipped: no previous tool step")
+        return True, ""
+    try:
+        text = await providers.complete(
+            model, _judge_messages(kind, summary, messages, tool_calls), 0.0, 512, "minimal",
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("diffgate judge failed model=%s kind=%s (defaulting approve): %s", model, kind, e)
+        return True, ""
+    log.info("diffgate judge raw model=%s kind=%s body=%s", model, kind, (text or "")[:2000])
+    return verdict_from_jev(answers_from_judge_text(text), config.JEV_APPROVE_MIN)
+
+
+async def _diffgate_propose(body: dict) -> dict:
+    try:
+        return await providers.forward_chat_json(
+            config.DIFFGATE_DRIVER, body, timeout=config.DIFFGATE_PROPOSE_TIMEOUT,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("diffgate driver (%s) propose failed (%s); falling back to %s",
+                    config.DIFFGATE_DRIVER, type(e).__name__, config.DIFFGATE_FALLBACK)
+        return await providers.forward_chat_json(
+            config.DIFFGATE_FALLBACK, body, timeout=config.DIFFGATE_PROPOSE_TIMEOUT,
+        )
+
+
+async def diffgate_decide(body: dict, messages: List[dict]) -> dict:
+    """Propose, score once, walk the judge list. Same result keys as m3judge_decide.
+
+    A final answer skips the score and both judges. The last rethink round ships
+    the tool call even when a judge still says no.
+    """
+    summary = await summarize_request(messages)
+    difficulty: Optional[int] = None
+    cur_body = body
+    rounds = config.DIFFGATE_JUDGE_ROUNDS
+    for rnd in range(rounds + 1):
+        proposal = await _diffgate_propose(cur_body)
+        choice = proposal["choices"][0]
+        msg = choice["message"]
+        if not msg.get("tool_calls"):
+            return {
+                "type": "final",
+                "summary": summary,
+                "m3_answer": msg.get("content") or "",
+                "rounds": rnd,
+                "difficulty": difficulty,
+            }
+        if difficulty is None:
+            difficulty = await score_difficulty(summary, messages, config.DIFFGATE_DIFFICULTY_MODEL)
+        verdicts: List[Tuple[bool, str]] = []
+        for kind, model in judges_for_difficulty(
+            difficulty, config.DIFFGATE_THRESHOLD, config.DIFFGATE_JUDGE, config.DIFFGATE_JUDGE2,
+        ):
+            approve, reason = await llm_tool_verdict(
+                model, summary, messages, msg["tool_calls"], kind=kind,
+            )
+            verdicts.append((approve, reason))
+            # One reject starts the rethink. Later judges are not called.
+            if not approve:
+                break
+        approve, reason = combine_verdicts(verdicts)
+        if approve or rnd >= rounds:
+            return {
+                "type": "tool",
+                "message": msg,
+                "finish": choice.get("finish_reason") or "tool_calls",
+                "approved": approve,
+                "rounds": rnd,
+                "summary": summary,
+                "difficulty": difficulty,
+            }
+        log.info("diffgate: rejected step (round %d, difficulty %s): %s", rnd + 1, difficulty, reason)
+        cur_body = inject_rejection(body, msg["tool_calls"], reason)
+    return {
+        "type": "final",
+        "summary": summary,
+        "m3_answer": "",
+        "rounds": rounds,
+        "difficulty": difficulty,
+    }
