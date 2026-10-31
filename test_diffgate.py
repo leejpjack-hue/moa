@@ -93,7 +93,7 @@ def _run_decide(monkeypatch, proposals, complete, messages=None, *, rounds=2, th
     messages = _history() if messages is None else messages
     seen = {"complete": [], "bodies": []}
 
-    async def fake_forward(model, body, timeout=None):
+    async def fake_forward(model, body, timeout=None, reasoning=None):
         seen["bodies"].append((model, json.loads(json.dumps(body))))
         item = proposals.pop(0)
         if isinstance(item, Exception):
@@ -567,7 +567,7 @@ def test_diffgate_first_step_forwards_the_driver_and_skips_decide(monkeypatch):
     monkeypatch.setattr(config, "TOOL_MODE", "diffgate")
     seen = {}
 
-    async def fake_forward(model, body, timeout=None):
+    async def fake_forward(model, body, timeout=None, reasoning=None):
         seen["model"] = model
         return {"id": "up", "choices": [{"message": {"role": "assistant", "content": "hi"}}]}
 
@@ -588,8 +588,9 @@ def test_diffgate_first_step_stream_is_a_raw_relay(monkeypatch):
     _pin(monkeypatch)
     monkeypatch.setattr(config, "TOOL_MODE", "diffgate")
 
-    async def fake_stream(model, _body):
+    async def fake_stream(model, _body, reasoning=None):
         assert model == "minimax-m3.1-flash-oai"
+        assert reasoning == "max"
         yield b"data: hi\n\n"
 
     monkeypatch.setattr(providers, "forward_chat_stream", fake_stream)
@@ -759,7 +760,7 @@ def test_other_tool_modes_do_not_enter_diffgate(monkeypatch):
 
     monkeypatch.setattr(moa, "diffgate_decide", diffgate_should_not_run)
 
-    async def fake_forward(model, body, timeout=None):
+    async def fake_forward(model, body, timeout=None, reasoning=None):
         return {
             "id": model,
             "choices": [{
@@ -879,3 +880,73 @@ print("ok")
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
     assert "ok" in proc.stdout
+
+
+
+def test_model_reasoning_defaults():
+    assert config.reasoning_for("minimax-m3.1-flash") == "max"
+    assert config.reasoning_for("minimax-m3.1-flash-oai") == "max"
+    assert config.reasoning_for("deepseek-v4.1-flash") == "max"
+    assert config.reasoning_for("glm-5.3-flash") == "max"
+    assert config.reasoning_for("gemini-4-argon") == "high"
+    assert config.reasoning_for("deepseek-v4-flash", "minimal") == "minimal"
+    assert config.reasoning_for("unknown-model", "medium") == "medium"
+
+
+def test_openai_reasoning_extra_grades_max_and_high():
+    assert providers._openai_reasoning_extra("max") == {
+        "thinking": {"type": "enabled"},
+        "reasoning_effort": "max",
+    }
+    assert providers._openai_reasoning_extra("high") == {
+        "thinking": {"type": "enabled"},
+        "reasoning_effort": "high",
+    }
+    assert providers._openai_reasoning_extra("minimal") == {
+        "thinking": {"type": "disabled"},
+    }
+
+
+def test_merge_reasoning_does_not_override_existing_thinking():
+    body = {"thinking": {"type": "disabled"}, "messages": []}
+    out = providers._merge_reasoning(body, "max")
+    assert out["thinking"] == {"type": "disabled"}
+    assert out["reasoning_effort"] == "max"
+
+
+def test_llm_tool_verdict_uses_model_reasoning(monkeypatch):
+    _pin(monkeypatch)
+    seen = []
+
+    async def fake_complete(model, _msgs, _temp, _max_tokens, reasoning):
+        seen.append((model, reasoning))
+        return _verdict(0.9)
+
+    monkeypatch.setattr(providers, "complete", fake_complete)
+    ok, reason = asyncio.run(moa.llm_tool_verdict(
+        "glm-5.3-flash", "task", _history(), [
+            {"id": "c", "type": "function", "function": {"name": "x", "arguments": "{}"}},
+        ]))
+    assert ok and reason == ""
+    assert seen == [("glm-5.3-flash", "max")]
+
+    seen.clear()
+    ok, _ = asyncio.run(moa.llm_tool_verdict(
+        "gemini-4-argon", "task", _history(), [
+            {"id": "c", "type": "function", "function": {"name": "x", "arguments": "{}"}},
+        ], kind="previous_step"))
+    assert ok
+    assert seen == [("gemini-4-argon", "high")]
+
+
+def test_diffgate_propose_forwards_driver_max(monkeypatch):
+    _pin(monkeypatch)
+    seen = []
+
+    async def fake_forward(model, body, timeout=None, reasoning=None):
+        seen.append((model, reasoning))
+        return _tool_response("ls")
+
+    monkeypatch.setattr(providers, "forward_chat_json", fake_forward)
+    asyncio.run(moa._diffgate_propose({"messages": []}))
+    assert seen == [("minimax-m3.1-flash-oai", "max")]

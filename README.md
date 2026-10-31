@@ -148,7 +148,13 @@ DIFFGATE_THRESHOLD=6
 DIFFGATE_JUDGE_ROUNDS=2
 DIFFGATE_PROPOSE_TIMEOUT=240
 DIFFGATE_FALLBACK=minimax-m3-oai
+DIFFGATE_M31_REASONING=max
+DIFFGATE_DEEPSEEK_V41_REASONING=max
+DIFFGATE_GLM_53_FLASH_REASONING=max
+DIFFGATE_GEMINI_ARGON_REASONING=high
 ```
+
+Default reasoning for those keys is **max** for MiniMax M3.1, Deepseek flash V4.1, and GLM 5.3 Flash, and **high** for Gemini 4 Argon. The proxy sends both `thinking.type=enabled` and `reasoning_effort` so gateways that honor either still get the level.
 
 ## Proxy — serve the winning combination
 

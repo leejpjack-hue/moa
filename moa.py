@@ -92,7 +92,8 @@ async def _propose(model_key: str, messages: List[dict]) -> Tuple[str, Optional[
     try:
         text = await providers.complete(
             model_key, messages, config.PROPOSER_TEMPERATURE,
-            config.PROPOSER_MAX_TOKENS, config.PROPOSER_REASONING,
+            config.PROPOSER_MAX_TOKENS,
+            config.reasoning_for(model_key, config.PROPOSER_REASONING),
         )
         return model_key, (text or None)
     except Exception as e:  # noqa: BLE001
@@ -125,12 +126,14 @@ async def run_moa(messages: List[dict]) -> str:
         log.warning("all proposers failed; falling back to a direct aggregator call")
         return await providers.complete(
             config.AGGREGATOR, messages, config.AGGREGATOR_TEMPERATURE,
-            config.AGGREGATOR_MAX_TOKENS, config.AGGREGATOR_REASONING,
+            config.AGGREGATOR_MAX_TOKENS,
+            config.reasoning_for(config.AGGREGATOR, config.AGGREGATOR_REASONING),
         )
     agg_messages = build_aggregation_messages(messages, proposals)
     return await providers.complete(
         config.AGGREGATOR, agg_messages, config.AGGREGATOR_TEMPERATURE,
-        config.AGGREGATOR_MAX_TOKENS, config.AGGREGATOR_REASONING,
+        config.AGGREGATOR_MAX_TOKENS,
+        config.reasoning_for(config.AGGREGATOR, config.AGGREGATOR_REASONING),
     )
 
 
@@ -140,7 +143,8 @@ async def run_moa_stream(messages: List[dict]) -> AsyncIterator[str]:
     agg_messages = build_aggregation_messages(messages, proposals) if proposals else messages
     async for delta in providers.stream(
         config.AGGREGATOR, agg_messages, config.AGGREGATOR_TEMPERATURE,
-        config.AGGREGATOR_MAX_TOKENS, config.AGGREGATOR_REASONING,
+        config.AGGREGATOR_MAX_TOKENS,
+        config.reasoning_for(config.AGGREGATOR, config.AGGREGATOR_REASONING),
     ):
         yield delta
 
@@ -560,7 +564,8 @@ async def llm_tool_verdict(model: str, summary: str, messages: List[dict], tool_
         return True, ""
     try:
         text = await providers.complete(
-            model, _judge_messages(kind, summary, messages, tool_calls), 0.0, 512, "minimal",
+            model, _judge_messages(kind, summary, messages, tool_calls), 0.0, 512,
+            config.reasoning_for(model, "minimal"),
         )
     except Exception as e:  # noqa: BLE001
         log.warning("diffgate judge failed model=%s kind=%s (defaulting approve): %s", model, kind, e)
@@ -570,15 +575,18 @@ async def llm_tool_verdict(model: str, summary: str, messages: List[dict], tool_
 
 
 async def _diffgate_propose(body: dict) -> dict:
+    driver_effort = config.reasoning_for(config.DIFFGATE_DRIVER, "max")
     try:
         return await providers.forward_chat_json(
             config.DIFFGATE_DRIVER, body, timeout=config.DIFFGATE_PROPOSE_TIMEOUT,
+            reasoning=driver_effort,
         )
     except Exception as e:  # noqa: BLE001
         log.warning("diffgate driver (%s) propose failed (%s); falling back to %s",
                     config.DIFFGATE_DRIVER, type(e).__name__, config.DIFFGATE_FALLBACK)
         return await providers.forward_chat_json(
             config.DIFFGATE_FALLBACK, body, timeout=config.DIFFGATE_PROPOSE_TIMEOUT,
+            reasoning=config.reasoning_for(config.DIFFGATE_FALLBACK, driver_effort),
         )
 
 

@@ -154,13 +154,13 @@ def _http_client() -> httpx.AsyncClient:
 # ---------------------------------------------------------------------------
 # Anthropic (MiniMax) helpers
 # ---------------------------------------------------------------------------
-# Reasoning-effort control. The OpenCode Go / z.ai gateways honor a `thinking`
-# flag (verified: type=disabled -> zero reasoning tokens), whereas graded
-# `reasoning_effort` is accepted but not reliably honored — so we use the on/off
-# flag. "minimal"/"low"/"off" => think OFF (fast panel drafts); "medium"/"high"
-# => think ON (deep judge synthesis); None => provider default.
+# Reasoning-effort control. OpenCode Go / z.ai honor `thinking` on/off. Graded
+# APIs also accept `reasoning_effort`. We send both when the level is medium /
+# high / max so gateways that only honor one still get a signal.
+# "minimal"/"low"/"off" => think OFF; "medium"/"high"/"max" => think ON + effort.
 _THINK_OFF = {"minimal", "low", "off", "none", "disabled", "false"}
-_THINK_ON = {"medium", "high", "on", "enabled", "true"}
+_THINK_ON = {"medium", "high", "max", "on", "enabled", "true"}
+_GRADED_EFFORT = {"medium", "high", "max"}
 
 
 def _openai_reasoning_extra(reasoning: Optional[str]) -> Optional[dict]:
@@ -170,8 +170,22 @@ def _openai_reasoning_extra(reasoning: Optional[str]) -> Optional[dict]:
     if r in _THINK_OFF:
         return {"thinking": {"type": "disabled"}}
     if r in _THINK_ON:
-        return {"thinking": {"type": "enabled"}}
+        extra: dict = {"thinking": {"type": "enabled"}}
+        if r in _GRADED_EFFORT:
+            extra["reasoning_effort"] = r
+        return extra
     return None
+
+
+def _merge_reasoning(payload: dict, reasoning: Optional[str]) -> dict:
+    """Attach thinking / reasoning_effort unless the body already set them."""
+    extra = _openai_reasoning_extra(reasoning)
+    if not extra:
+        return payload
+    out = dict(payload)
+    for key, value in extra.items():
+        out.setdefault(key, value)
+    return out
 
 
 def _split_system(messages: List[dict]) -> Tuple[str, List[dict]]:
@@ -196,9 +210,16 @@ async def _anthropic_complete(provider: str, model_id: str, messages: List[dict]
         "messages": conv,
         "max_tokens": max_tokens,
     }
-    if (reasoning or "").lower() in _THINK_ON and max_tokens > 1280:
+    level = (reasoning or "").lower()
+    if level in _THINK_ON and max_tokens > 1280:
         # Anthropic extended thinking requires temperature to be left at default.
-        payload["thinking"] = {"type": "enabled", "budget_tokens": min(max_tokens - 256, 4096)}
+        if level == "max":
+            budget = min(max_tokens - 256, 16384)
+        elif level == "high":
+            budget = min(max_tokens - 256, 8192)
+        else:
+            budget = min(max_tokens - 256, 4096)
+        payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
     else:
         payload["temperature"] = temperature
     if system:
@@ -332,14 +353,17 @@ def supports_passthrough(model_key: str) -> bool:
     return PROVIDERS[provider_of(model_key)]["protocol"] == "openai"
 
 
-async def forward_chat_json(model_key: str, body: dict, timeout: Optional[float] = None) -> dict:
+async def forward_chat_json(model_key: str, body: dict, timeout: Optional[float] = None,
+                            reasoning: Optional[str] = None) -> dict:
     """Transparent (non-stream) pass-through of a full chat-completions request —
     preserves tools / tool_choice and returns the upstream response verbatim
     (including structured tool_calls). Used for agentic/tool turns.
-    `timeout` overrides the per-request read timeout (e.g. fail fast to a fallback)."""
+    `timeout` overrides the per-request read timeout (e.g. fail fast to a fallback).
+    `reasoning` sets thinking / reasoning_effort when the body did not already."""
     provider, model_id = MODELS[model_key]
     p = PROVIDERS[provider]
     payload = _apply_locked_temperature(model_key, {**body, "model": model_id, "stream": False})
+    payload = _merge_reasoning(payload, reasoning)
     payload.pop("stream_options", None)  # only valid with stream=true; we force stream off here
     headers = {"Authorization": f"Bearer {p['token']}", "Content-Type": "application/json"}
     url = f"{p['base_url']}/chat/completions"
@@ -358,12 +382,15 @@ async def forward_chat_json(model_key: str, body: dict, timeout: Optional[float]
     raise last_exc
 
 
-async def forward_chat_stream(model_key: str, body: dict) -> AsyncIterator[bytes]:
+async def forward_chat_stream(model_key: str, body: dict,
+                              reasoning: Optional[str] = None) -> AsyncIterator[bytes]:
     """Transparent streaming pass-through — relays the upstream SSE bytes as-is so
-    tool_call deltas reach the client intact."""
+    tool_call deltas reach the client intact.
+    `reasoning` sets thinking / reasoning_effort when the body did not already."""
     provider, model_id = MODELS[model_key]
     p = PROVIDERS[provider]
     payload = _apply_locked_temperature(model_key, {**body, "model": model_id, "stream": True})
+    payload = _merge_reasoning(payload, reasoning)
     headers = {"Authorization": f"Bearer {p['token']}", "Content-Type": "application/json"}
     url = f"{p['base_url']}/chat/completions"
     last_exc = None

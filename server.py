@@ -270,8 +270,11 @@ async def _diffgate_stream(body, messages, cid, created, model_name, ntools, pro
         agg = moa.build_3outcome_messages(result["summary"], result["m3_answer"], others)
         log.info("route=DIFFGATE-FINAL panel=%d judge=%s stream=True prompt=%r",
                  len(others), config.AGGREGATOR, prompt)
-        async for delta in providers.stream(config.AGGREGATOR, agg, config.AGGREGATOR_TEMPERATURE,
-                                            config.AGGREGATOR_MAX_TOKENS, config.AGGREGATOR_REASONING):
+        async for delta in providers.stream(
+            config.AGGREGATOR, agg, config.AGGREGATOR_TEMPERATURE,
+            config.AGGREGATOR_MAX_TOKENS,
+            config.reasoning_for(config.AGGREGATOR, config.AGGREGATOR_REASONING),
+        ):
             yield _sse_chunk(cid, created, model_name, content=delta)
     except Exception as e:
         log.exception("diffgate stream error")
@@ -291,12 +294,15 @@ async def _handle_diffgate(body, messages, stream, cid, created, model_name):
         )
 
     if not post_tool:
-        log.info("route=DIFFGATE-DIRECT model=%s tools=%d stream=%s prompt=%r",
-                 config.DIFFGATE_DRIVER, ntools, stream, prompt)
+        driver_effort = config.reasoning_for(config.DIFFGATE_DRIVER, "max")
+        log.info("route=DIFFGATE-DIRECT model=%s tools=%d stream=%s reasoning=%s prompt=%r",
+                 config.DIFFGATE_DRIVER, ntools, stream, driver_effort, prompt)
         if stream:
-            return StreamingResponse(providers.forward_chat_stream(config.DIFFGATE_DRIVER, body),
-                                     media_type="text/event-stream")
-        return JSONResponse(await providers.forward_chat_json(config.DIFFGATE_DRIVER, body))
+            return StreamingResponse(
+                providers.forward_chat_stream(config.DIFFGATE_DRIVER, body, reasoning=driver_effort),
+                media_type="text/event-stream")
+        return JSONResponse(await providers.forward_chat_json(
+            config.DIFFGATE_DRIVER, body, reasoning=driver_effort))
 
     if stream:
         return StreamingResponse(
@@ -317,8 +323,11 @@ async def _handle_diffgate(body, messages, stream, cid, created, model_name):
     agg = moa.build_3outcome_messages(result["summary"], result["m3_answer"], others)
     log.info("route=DIFFGATE-FINAL panel=%d judge=%s stream=False prompt=%r",
              len(others), config.AGGREGATOR, prompt)
-    answer = await providers.complete(config.AGGREGATOR, agg, config.AGGREGATOR_TEMPERATURE,
-                                      config.AGGREGATOR_MAX_TOKENS, config.AGGREGATOR_REASONING)
+    answer = await providers.complete(
+        config.AGGREGATOR, agg, config.AGGREGATOR_TEMPERATURE,
+        config.AGGREGATOR_MAX_TOKENS,
+        config.reasoning_for(config.AGGREGATOR, config.AGGREGATOR_REASONING),
+    )
     return JSONResponse(_completion_json(cid, created, model_name, answer))
 
 
