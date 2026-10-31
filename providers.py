@@ -85,6 +85,7 @@ MODELS: Dict[str, Tuple[str, str]] = {
     "deepseek-v4.1-flash": ("opencode", os.getenv("DEEPSEEK_V41_FLASH_MODEL", "deepseek-v4.1-flash")),
     "mimo-v2.5":         ("opencode", os.getenv("MIMO_MODEL",           "mimo-v2.5")),
     "gpt-5.6-luna":      ("opencode", os.getenv("GPT_LUNA_MODEL",       "gpt-5.6-luna")),
+    "claude-haiku-5-5":  ("opencode", os.getenv("CLAUDE_HAIKU_MODEL",   "claude-haiku-5-5")),
     "mimo-v2.5-pro":     ("opencode", os.getenv("MIMO_PRO_MODEL",       "mimo-v2.5-pro")),
     "kimi-k2.7-code":    ("opencode", os.getenv("KIMI_CODE_MODEL",      "kimi-k2.7-code")),
     "kimi-k3":           ("opencode", os.getenv("KIMI_K3_MODEL",        "kimi-k3")),
@@ -246,19 +247,25 @@ def _http_client() -> httpx.AsyncClient:
 # high / max so gateways that only honor one still get a signal.
 # "minimal"/"low"/"off" => think OFF; "medium"/"high"/"max" => think ON + effort.
 #
-# Exception: OpenAI-Responses-backed Go models (gpt-*-luna) reject the bare
-# `thinking` field with HTTP 400 ("cannot be represented by openai-responses").
+# Exception: some OpenCode Go models reject bare `thinking` on chat/completions
+# (openai-responses for gpt-*-luna; anthropic-messages for claude-haiku-*).
 # Those accept `reasoning_effort` only: none|low|medium|high|xhigh|max.
 _THINK_OFF = {"minimal", "low", "off", "none", "disabled", "false"}
 _THINK_ON = {"medium", "high", "max", "xhigh", "on", "enabled", "true"}
 _GRADED_EFFORT = {"medium", "high", "max", "xhigh"}
-_RESPONSES_REASONING_PREFIXES = ("gpt-5.6-luna", "gpt-6-luna")
-_RESPONSES_EFFORT_OFF = {"minimal", "off", "none", "disabled", "false"}
+_EFFORT_ONLY_REASONING_PREFIXES = (
+    "gpt-5.6-luna", "gpt-6-luna", "claude-haiku-5-5", "claude-haiku",
+)
+_EFFORT_ONLY_OFF = {"minimal", "off", "none", "disabled", "false"}
 
 
-def _uses_responses_reasoning(model_key: str) -> bool:
+def _uses_effort_only_reasoning(model_key: str) -> bool:
     ident = f"{model_key} {_upstream_id(model_key)}".lower()
-    return any(p in ident for p in _RESPONSES_REASONING_PREFIXES)
+    return any(p in ident for p in _EFFORT_ONLY_REASONING_PREFIXES)
+
+
+# Back-compat alias used by older tests / call sites.
+_uses_responses_reasoning = _uses_effort_only_reasoning
 
 
 def _openai_reasoning_extra(reasoning: Optional[str],
@@ -266,9 +273,9 @@ def _openai_reasoning_extra(reasoning: Optional[str],
     if not reasoning:
         return None
     r = reasoning.lower()
-    if model_key and _uses_responses_reasoning(model_key):
-        # Responses wire: never send `thinking` (400s). Map levels to effort.
-        if r in _RESPONSES_EFFORT_OFF:
+    if model_key and _uses_effort_only_reasoning(model_key):
+        # Never send `thinking` (400s). Map levels to effort.
+        if r in _EFFORT_ONLY_OFF:
             return {"reasoning_effort": "none"}
         if r == "low":
             return {"reasoning_effort": "low"}
@@ -291,7 +298,7 @@ def _merge_reasoning(payload: dict, reasoning: Optional[str],
                      model_key: Optional[str] = None) -> dict:
     """Attach thinking / reasoning_effort unless the body already set them."""
     out = dict(payload)
-    if model_key and _uses_responses_reasoning(model_key):
+    if model_key and _uses_effort_only_reasoning(model_key):
         # Drop incompatible thinking / nested reasoning blobs clients may send.
         out.pop("thinking", None)
         if isinstance(out.get("reasoning"), dict):

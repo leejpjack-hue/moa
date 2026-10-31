@@ -27,3 +27,12 @@ def test_merge_strips_thinking_for_luna():
     out = providers._merge_reasoning(body, "minimal", "gpt-5.6-luna")
     assert "thinking" not in out
     assert out["reasoning_effort"] == "none"
+
+
+def test_haiku_uses_effort_only():
+    extra = providers._openai_reasoning_extra("minimal", "claude-haiku-5-5")
+    assert extra == {"reasoning_effort": "none"}
+    body = {"messages": [], "thinking": {"type": "disabled"}}
+    out = providers._merge_reasoning(body, "high", "claude-haiku-5-5")
+    assert "thinking" not in out
+    assert out["reasoning_effort"] == "high"

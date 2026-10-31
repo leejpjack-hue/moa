@@ -14,7 +14,7 @@ Two tools over your three model providers:
 | MiniMax | **Anthropic** Messages | `https://api.minimaxi.com/anthropic` | `minimax-m3`, `minimax-m3.1-flash` |
 | MiniMax OpenAI | OpenAI | `https://api.minimaxi.com/v1` | `minimax-m3-oai`, `minimax-m3.1-flash-oai` |
 | z.ai (GLM Coding Plan) | OpenAI | `https://api.z.ai/api/coding/paas/v4` | `glm-5.2`, `glm-5.3`, `glm-5.3-flash` |
-| OpenCode Go ("opencode go") | OpenAI | `https://opencode.ai/zen/go/v1` | `deepseek-v4-pro`, `deepseek-v4-flash`, `deepseek-v4.1-flash`, `gemini-4-argon`, `mimo-v2.5`, `qwen3.7-plus` |
+| OpenCode Go ("opencode go") | OpenAI | `https://opencode.ai/zen/go/v1` | `deepseek-v4-pro`, `deepseek-v4-flash`, `deepseek-v4.1-flash`, `gemini-4-argon`, `claude-haiku-5-5`, `mimo-v2.5`, `qwen3.7-plus` |
 
 Keys are already in `.env`. These are the **subscription** endpoints (z.ai Coding
 Plan and OpenCode Go), *not* the pay-per-token ones — pointing a valid key at the
