@@ -240,8 +240,6 @@ async def _handle_m3judge(body, messages, stream, cid, created, model_name):
 
 
 async def _diffgate_stream(body, messages, cid, created, model_name, ntools, prompt):
-    """Streaming diffgate: driver proposes, chat judges gate tool calls, finals
-    use the 3-outcome aggregator path."""
     yield _sse_chunk(cid, created, model_name, role="assistant")
     try:
         result = None
@@ -275,7 +273,7 @@ async def _diffgate_stream(body, messages, cid, created, model_name, ntools, pro
         async for delta in providers.stream(config.AGGREGATOR, agg, config.AGGREGATOR_TEMPERATURE,
                                             config.AGGREGATOR_MAX_TOKENS, config.AGGREGATOR_REASONING):
             yield _sse_chunk(cid, created, model_name, content=delta)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.exception("diffgate stream error")
         yield _sse_chunk(cid, created, model_name, content=f"\n\n[MOA error: {e}]")
     yield _sse_chunk(cid, created, model_name, finish="stop")
