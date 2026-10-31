@@ -86,9 +86,12 @@ MODELS: Dict[str, Tuple[str, str]] = {
     "glm-5.3":           ("zai",      os.getenv("GLM_53_MODEL",         "glm-5.3")),
     "glm-5.3-flash":     ("zai",      os.getenv("GLM_53_FLASH_MODEL",   "glm-5.3-flash")),
     "deepseek-v4-pro":   ("opencode", os.getenv("DEEPSEEK_PRO_MODEL",   "deepseek-v4-pro")),
-    "deepseek-v4-flash": ("opencode", os.getenv("DEEPSEEK_FLASH_MODEL", "deepseek-v4-flash")),
+    # OpenCode Go dropped deepseek-v4-flash ("Model is unavailable"); alias to v4.1.
+    "deepseek-v4-flash": ("opencode", os.getenv("DEEPSEEK_FLASH_MODEL", "deepseek-v4.1-flash")),
     "deepseek-v4.1-flash": ("opencode", os.getenv("DEEPSEEK_V41_FLASH_MODEL", "deepseek-v4.1-flash")),
-    "mimo-v2.5":         ("opencode", os.getenv("MIMO_MODEL",           "mimo-v2.5")),
+    # mimo-v2.5 is deprecated on Go (410); default upstream is mimo-v2.6-flash.
+    "mimo-v2.5":         ("opencode", os.getenv("MIMO_MODEL",           "mimo-v2.6-flash")),
+    "mimo-v2.6-flash":   ("opencode", os.getenv("MIMO_V26_FLASH_MODEL", "mimo-v2.6-flash")),
     "gpt-5.6-luna":      ("opencode", os.getenv("GPT_LUNA_MODEL",       "gpt-5.6-luna")),
     "claude-haiku-5-5":  ("opencode", os.getenv("CLAUDE_HAIKU_MODEL",   "claude-haiku-5-5")),
     "mimo-v2.5-pro":     ("opencode", os.getenv("MIMO_PRO_MODEL",       "mimo-v2.5-pro")),

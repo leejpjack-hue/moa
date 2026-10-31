@@ -50,7 +50,7 @@ AGGREGATOR_REASONING = os.getenv("MOA_AGGREGATOR_REASONING", "medium")
 #   "passthrough" = straight to the judge, no panel (single-model, judge-heavy).
 TOOL_MODE = os.getenv("MOA_TOOL_MODE", "driver")
 # Cheap model that drives the tool/reasoning loop in "driver" mode.
-MOA_DRIVER = os.getenv("MOA_DRIVER", "deepseek-v4-flash")
+MOA_DRIVER = os.getenv("MOA_DRIVER", "deepseek-v4.1-flash")
 # Panel mode: cap each injected draft (the judge already has the full conversation,
 # so full drafts just balloon its input). 0 = no trim.
 PANEL_DRAFT_MAX_CHARS = int(os.getenv("MOA_DRAFT_MAX_CHARS", "1500"))
@@ -59,9 +59,9 @@ PANEL_DRAFT_MAX_CHARS = int(os.getenv("MOA_DRAFT_MAX_CHARS", "1500"))
 # Strongest model; drives tools. Must be OpenAI-protocol (so it can emit tool
 # calls) -> MiniMax's OpenAI-compatible endpoint (direct, uses your MiniMax key).
 MOA_STRONG = os.getenv("MOA_STRONG", "minimax-m3-oai")
-MOA_SUMMARIZER = os.getenv("MOA_SUMMARIZER", "deepseek-v4-flash")
+MOA_SUMMARIZER = os.getenv("MOA_SUMMARIZER", "deepseek-v4.1-flash")
 # The "other two" panel models used (with M3) in 3-outcome final synthesis.
-MOA_PANEL_OTHERS = [m.strip() for m in os.getenv("MOA_PANEL_OTHERS", "mimo-v2.5,deepseek-v4-flash").split(",") if m.strip()]
+MOA_PANEL_OTHERS = [m.strip() for m in os.getenv("MOA_PANEL_OTHERS", "claude-haiku-5-5,deepseek-v4.1-flash").split(",") if m.strip()]
 MOA_JUDGE_ROUNDS = int(os.getenv("MOA_JUDGE_ROUNDS", "2"))    # max reject->rethink rounds
 # M3 (MiniMax-direct) can stall on big agentic payloads. Give it a generous
 # timeout; if a propose call still exceeds it, fall back to MOA_M3_FALLBACK
@@ -73,7 +73,7 @@ DIFFGATE_DRIVER = os.getenv("DIFFGATE_DRIVER", "minimax-m3.1-flash-oai")
 DIFFGATE_PANEL = [m.strip() for m in os.getenv("DIFFGATE_PANEL", "deepseek-v4.1-flash").split(",") if m.strip()]
 DIFFGATE_JUDGE = os.getenv("DIFFGATE_JUDGE", "glm-5.3-flash")
 DIFFGATE_JUDGE2 = os.getenv("DIFFGATE_JUDGE2", "gemini-4-argon")
-DIFFGATE_DIFFICULTY_MODEL = os.getenv("DIFFGATE_DIFFICULTY_MODEL", "deepseek-v4-flash")
+DIFFGATE_DIFFICULTY_MODEL = os.getenv("DIFFGATE_DIFFICULTY_MODEL", "deepseek-v4.1-flash")
 DIFFGATE_THRESHOLD = int(os.getenv("DIFFGATE_THRESHOLD", "6"))
 DIFFGATE_JUDGE_ROUNDS = int(os.getenv("DIFFGATE_JUDGE_ROUNDS", "2"))
 DIFFGATE_PROPOSE_TIMEOUT = float(os.getenv("DIFFGATE_PROPOSE_TIMEOUT", "240"))
