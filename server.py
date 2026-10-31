@@ -284,6 +284,11 @@ async def _handle_diffgate(body, messages, stream, cid, created, model_name):
     prompt = _last_user_preview(messages)
     ntools = len(body.get("tools") or [])
     post_tool = (messages[-1].get("role") == "tool") if messages else False
+    if not providers.supports_passthrough(config.DIFFGATE_DRIVER):
+        raise HTTPException(
+            status_code=500,
+            detail=f"DIFFGATE_DRIVER={config.DIFFGATE_DRIVER!r} must be an OpenAI-protocol model key",
+        )
 
     if not post_tool:
         log.info("route=DIFFGATE-DIRECT model=%s tools=%d stream=%s prompt=%r",

@@ -545,7 +545,7 @@ async def score_difficulty(summary: str, messages: List[dict], model: str) -> in
         text = await providers.complete(
             model, _difficulty_messages(summary, messages), 0.0, 256, "minimal",
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         log.warning("diffgate difficulty failed model=%s (defaulting 1): %s", model, e)
         return 1
     score = parse_difficulty(text)
@@ -562,7 +562,7 @@ async def llm_tool_verdict(model: str, summary: str, messages: List[dict], tool_
         text = await providers.complete(
             model, _judge_messages(kind, summary, messages, tool_calls), 0.0, 512, "minimal",
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         log.warning("diffgate judge failed model=%s kind=%s (defaulting approve): %s", model, kind, e)
         return True, ""
     log.info("diffgate judge raw model=%s kind=%s body=%s", model, kind, (text or "")[:2000])
@@ -574,7 +574,7 @@ async def _diffgate_propose(body: dict) -> dict:
         return await providers.forward_chat_json(
             config.DIFFGATE_DRIVER, body, timeout=config.DIFFGATE_PROPOSE_TIMEOUT,
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         log.warning("diffgate driver (%s) propose failed (%s); falling back to %s",
                     config.DIFFGATE_DRIVER, type(e).__name__, config.DIFFGATE_FALLBACK)
         return await providers.forward_chat_json(
