@@ -239,6 +239,86 @@ async def _handle_m3judge(body, messages, stream, cid, created, model_name):
     return JSONResponse(_completion_json(cid, created, model_name, answer))
 
 
+async def _diffgate_stream(body, messages, cid, created, model_name, ntools, prompt):
+    """Streaming diffgate: driver proposes, chat judges gate tool calls, finals
+    use the 3-outcome aggregator path."""
+    yield _sse_chunk(cid, created, model_name, role="assistant")
+    try:
+        result = None
+        async for kind, val in _with_heartbeats(moa.diffgate_decide(body, messages)):
+            if kind == "hb":
+                yield HEARTBEAT
+            else:
+                result = val
+
+        if result["type"] == "tool":
+            log.info("route=DIFFGATE reviewer=%s judge2=%s difficulty=%s approved=%s rounds=%d tools=%d stream=True prompt=%r",
+                     config.DIFFGATE_JUDGE, config.DIFFGATE_JUDGE2, result.get("difficulty"),
+                     result.get("approved"), result.get("rounds"), ntools, prompt)
+            m = result["message"]
+            if m.get("content"):
+                yield _sse_chunk(cid, created, model_name, content=m["content"])
+            yield _sse_chunk(cid, created, model_name, tool_calls=m["tool_calls"])
+            yield _sse_chunk(cid, created, model_name, finish=result["finish"])
+            yield "data: [DONE]\n\n"
+            return
+
+        others = []
+        async for kind, val in _with_heartbeats(moa.run_panel(messages, models=config.DIFFGATE_PANEL)):
+            if kind == "hb":
+                yield HEARTBEAT
+            else:
+                others = val
+        agg = moa.build_3outcome_messages(result["summary"], result["m3_answer"], others)
+        log.info("route=DIFFGATE-FINAL panel=%d judge=%s stream=True prompt=%r",
+                 len(others), config.AGGREGATOR, prompt)
+        async for delta in providers.stream(config.AGGREGATOR, agg, config.AGGREGATOR_TEMPERATURE,
+                                            config.AGGREGATOR_MAX_TOKENS, config.AGGREGATOR_REASONING):
+            yield _sse_chunk(cid, created, model_name, content=delta)
+    except Exception as e:  # noqa: BLE001
+        log.exception("diffgate stream error")
+        yield _sse_chunk(cid, created, model_name, content=f"\n\n[MOA error: {e}]")
+    yield _sse_chunk(cid, created, model_name, finish="stop")
+    yield "data: [DONE]\n\n"
+
+
+async def _handle_diffgate(body, messages, stream, cid, created, model_name):
+    prompt = _last_user_preview(messages)
+    ntools = len(body.get("tools") or [])
+    post_tool = (messages[-1].get("role") == "tool") if messages else False
+
+    if not post_tool:
+        log.info("route=DIFFGATE-DIRECT model=%s tools=%d stream=%s prompt=%r",
+                 config.DIFFGATE_DRIVER, ntools, stream, prompt)
+        if stream:
+            return StreamingResponse(providers.forward_chat_stream(config.DIFFGATE_DRIVER, body),
+                                     media_type="text/event-stream")
+        return JSONResponse(await providers.forward_chat_json(config.DIFFGATE_DRIVER, body))
+
+    if stream:
+        return StreamingResponse(
+            _diffgate_stream(body, messages, cid, created, model_name, ntools, prompt),
+            media_type="text/event-stream")
+
+    result = await moa.diffgate_decide(body, messages)
+    if result["type"] == "tool":
+        log.info("route=DIFFGATE reviewer=%s judge2=%s difficulty=%s approved=%s rounds=%d tools=%d stream=False prompt=%r",
+                 config.DIFFGATE_JUDGE, config.DIFFGATE_JUDGE2, result.get("difficulty"),
+                 result.get("approved"), result.get("rounds"), ntools, prompt)
+        return JSONResponse({
+            "id": cid, "object": "chat.completion", "created": created, "model": model_name,
+            "choices": [{"index": 0, "message": result["message"], "finish_reason": result["finish"]}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        })
+    others = await moa.run_panel(messages, models=config.DIFFGATE_PANEL)
+    agg = moa.build_3outcome_messages(result["summary"], result["m3_answer"], others)
+    log.info("route=DIFFGATE-FINAL panel=%d judge=%s stream=False prompt=%r",
+             len(others), config.AGGREGATOR, prompt)
+    answer = await providers.complete(config.AGGREGATOR, agg, config.AGGREGATOR_TEMPERATURE,
+                                      config.AGGREGATOR_MAX_TOKENS, config.AGGREGATOR_REASONING)
+    return JSONResponse(_completion_json(cid, created, model_name, answer))
+
+
 async def _handle_tools(body, messages, stream, cid, created, model_name):
     """Route a tool-bearing (agentic) request per config.TOOL_MODE."""
     prompt = _last_user_preview(messages)
@@ -247,6 +327,9 @@ async def _handle_tools(body, messages, stream, cid, created, model_name):
 
     if mode == "m3judge":
         return await _handle_m3judge(body, messages, stream, cid, created, model_name)
+
+    if mode == "diffgate":
+        return await _handle_diffgate(body, messages, stream, cid, created, model_name)
 
     if mode == "driver":
         if stream:
