@@ -11,15 +11,25 @@ Two tools over your three model providers:
 
 | Provider | Protocol | Endpoint | Models |
 |---|---|---|---|
-| MiniMax | **Anthropic** Messages | `https://api.minimaxi.com/anthropic` | `minimax-m3` |
-| z.ai (GLM Coding Plan) | OpenAI | `https://api.z.ai/api/coding/paas/v4` | `glm-5.2` |
-| OpenCode Go ("opencode go") | OpenAI | `https://opencode.ai/zen/go/v1` | `deepseek-v4-pro`, `deepseek-v4-flash`, `mimo-v2.5`, `qwen3.7-plus` |
+| MiniMax | **Anthropic** Messages | `https://api.minimaxi.com/anthropic` | `minimax-m3`, `minimax-m3.1-flash` |
+| MiniMax OpenAI | OpenAI | `https://api.minimaxi.com/v1` | `minimax-m3-oai`, `minimax-m3.1-flash-oai` |
+| z.ai (GLM Coding Plan) | OpenAI | `https://api.z.ai/api/coding/paas/v4` | `glm-5.2`, `glm-5.3`, `glm-5.3-flash` |
+| OpenCode Go ("opencode go") | OpenAI | `https://opencode.ai/zen/go/v1` | `deepseek-v4-pro`, `deepseek-v4-flash`, `deepseek-v4.1-flash`, `gemini-4-argon`, `mimo-v2.5`, `qwen3.7-plus` |
 
 Keys are already in `.env`. These are the **subscription** endpoints (z.ai Coding
 Plan and OpenCode Go), *not* the pay-per-token ones — pointing a valid key at the
 wrong base URL returns "insufficient balance". All six models were verified
 generating live on 2026-06-20. `python bench.py list-models` prints the full
 catalog if you want to swap any id in `.env`.
+
+`minimax-m3.1-flash`, `minimax-m3.1-flash-oai`, `deepseek-v4.1-flash`,
+`glm-5.3-flash`, and `gemini-4-argon` ship with placeholder upstream ids.
+Confirm them with `python bench.py list-models` before a live diffgate run.
+Set `MINIMAX_M31_FLASH_MODEL`, `MINIMAX_M31_FLASH_OAI_MODEL`,
+`DEEPSEEK_V41_FLASH_MODEL`, `GLM_53_FLASH_MODEL`, and `GEMINI_4_ARGON_MODEL`.
+Leave `MINIMAX_MODEL`, `MINIMAX_OAI_MODEL`, `DEEPSEEK_FLASH_MODEL`, and
+`GLM_53_MODEL` on the ids the other modes already use. `gemini-4-argon` is
+registered on OpenCode Go.
 
 > **Note:** "deepseek flash 4" is the id `deepseek-v4-flash`. The reasoning models
 > (deepseek / glm / mimo) need a real token budget — with a tiny `max_tokens` they
@@ -110,6 +120,41 @@ or in `.env`: `MOA_PROPOSER_REASONING`, `MOA_AGGREGATOR_REASONING`,
 > or rejects M3's next tool call via `POST /v1/systemone`. Set `TYPESAFE_API_KEY`.
 > A missing key or an API error fails open (the call is approved). Final answers
 > still go through `MOA_AGGREGATOR`.
+>
+> `diffgate` reviews tool calls with chat models. See [Run diffgate](#run-diffgate).
+
+## Run diffgate
+
+Set `MOA_TOOL_MODE=diffgate`. Point the client at `http://localhost:8000/v1` with model `moa-best`, and send `tools` as usual.
+
+The first step of a turn forwards `DIFFGATE_DRIVER`. The default key is `minimax-m3.1-flash-oai`. After a tool result, `DIFFGATE_DIFFICULTY_MODEL` scores the next step from 1 to 10, once for that turn. `DIFFGATE_JUDGE` reviews the proposed calls as JSON. The default key is `glm-5.3-flash`. It uses the same sound-next-step bar as Jev. This mode never calls `jev_systemone`. When the score is greater than `DIFFGATE_THRESHOLD`, `DIFFGATE_JUDGE2` also checks those calls and the previous tool step. The default key is `gemini-4-argon`, and the default threshold is 6. A score of 6 uses the first judge only. The call ships when every judge on that list approves.
+
+A proposal with no tool call runs `DIFFGATE_PANEL`, default `deepseek-v4.1-flash`, and then `AGGREGATOR` on the 3-outcome prompt. The driver text is Candidate A.
+
+A score that is missing or outside 1 to 10 becomes 1, so the second judge stays off. A failed judge request approves the call. After `DIFFGATE_JUDGE_ROUNDS` rejections, the proxy returns the tool call even when a judge still rejects it.
+
+Keep `MOA_DRIVER`, `MOA_STRONG`, and `AGGREGATOR` on OpenAI-protocol keys. The router checks those three keys before it reads `MOA_TOOL_MODE`.
+
+Copy these lines into `.env`.
+
+```
+MOA_TOOL_MODE=diffgate
+DIFFGATE_DRIVER=minimax-m3.1-flash-oai
+DIFFGATE_PANEL=deepseek-v4.1-flash
+DIFFGATE_JUDGE=glm-5.3-flash
+DIFFGATE_JUDGE2=gemini-4-argon
+DIFFGATE_DIFFICULTY_MODEL=deepseek-v4-flash
+DIFFGATE_THRESHOLD=6
+DIFFGATE_JUDGE_ROUNDS=2
+DIFFGATE_PROPOSE_TIMEOUT=240
+DIFFGATE_FALLBACK=minimax-m3-oai
+DIFFGATE_M31_REASONING=max
+DIFFGATE_DEEPSEEK_V41_REASONING=max
+DIFFGATE_GLM_53_FLASH_REASONING=max
+DIFFGATE_GEMINI_ARGON_REASONING=high
+```
+
+Default reasoning for those keys is **max** for MiniMax M3.1, Deepseek flash V4.1, and GLM 5.3 Flash, and **high** for Gemini 4 Argon. The proxy sends both `thinking.type=enabled` and `reasoning_effort` so gateways that honor either still get the level.
 
 ## Proxy — serve the winning combination
 

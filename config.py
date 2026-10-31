@@ -69,6 +69,31 @@ MOA_JUDGE_ROUNDS = int(os.getenv("MOA_JUDGE_ROUNDS", "2"))    # max reject->reth
 M3_PROPOSE_TIMEOUT = float(os.getenv("MOA_M3_PROPOSE_TIMEOUT", "240"))
 MOA_M3_FALLBACK = os.getenv("MOA_M3_FALLBACK", "minimax-m2.7")
 
+DIFFGATE_DRIVER = os.getenv("DIFFGATE_DRIVER", "minimax-m3.1-flash-oai")
+DIFFGATE_PANEL = [m.strip() for m in os.getenv("DIFFGATE_PANEL", "deepseek-v4.1-flash").split(",") if m.strip()]
+DIFFGATE_JUDGE = os.getenv("DIFFGATE_JUDGE", "glm-5.3-flash")
+DIFFGATE_JUDGE2 = os.getenv("DIFFGATE_JUDGE2", "gemini-4-argon")
+DIFFGATE_DIFFICULTY_MODEL = os.getenv("DIFFGATE_DIFFICULTY_MODEL", "deepseek-v4-flash")
+DIFFGATE_THRESHOLD = int(os.getenv("DIFFGATE_THRESHOLD", "6"))
+DIFFGATE_JUDGE_ROUNDS = int(os.getenv("DIFFGATE_JUDGE_ROUNDS", "2"))
+DIFFGATE_PROPOSE_TIMEOUT = float(os.getenv("DIFFGATE_PROPOSE_TIMEOUT", "240"))
+DIFFGATE_FALLBACK = os.getenv("DIFFGATE_FALLBACK", "minimax-m3-oai")
+
+# Per-model default reasoning effort. Wins over the global panel/aggregator
+# recipe when that logical key is used. Overridable via env.
+MODEL_REASONING_DEFAULTS = {
+    "minimax-m3.1-flash": os.getenv("DIFFGATE_M31_REASONING", "max"),
+    "minimax-m3.1-flash-oai": os.getenv("DIFFGATE_M31_REASONING", "max"),
+    "deepseek-v4.1-flash": os.getenv("DIFFGATE_DEEPSEEK_V41_REASONING", "max"),
+    "glm-5.3-flash": os.getenv("DIFFGATE_GLM_53_FLASH_REASONING", "max"),
+    "gemini-4-argon": os.getenv("DIFFGATE_GEMINI_ARGON_REASONING", "high"),
+}
+
+
+def reasoning_for(model_key: str, fallback: str = "minimal") -> str:
+    """Effort for a logical model key. Named models use their default first."""
+    return MODEL_REASONING_DEFAULTS.get(model_key, fallback)
+
 SUMMARY_SYSTEM = (
     "Summarize the user's current task/request in 100 words or fewer. Capture the "
     "goal and key constraints. Output only the summary, no preamble."
