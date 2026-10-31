@@ -245,15 +245,38 @@ def _http_client() -> httpx.AsyncClient:
 # APIs also accept `reasoning_effort`. We send both when the level is medium /
 # high / max so gateways that only honor one still get a signal.
 # "minimal"/"low"/"off" => think OFF; "medium"/"high"/"max" => think ON + effort.
+#
+# Exception: OpenAI-Responses-backed Go models (gpt-*-luna) reject the bare
+# `thinking` field with HTTP 400 ("cannot be represented by openai-responses").
+# Those accept `reasoning_effort` only: none|low|medium|high|xhigh|max.
 _THINK_OFF = {"minimal", "low", "off", "none", "disabled", "false"}
-_THINK_ON = {"medium", "high", "max", "on", "enabled", "true"}
-_GRADED_EFFORT = {"medium", "high", "max"}
+_THINK_ON = {"medium", "high", "max", "xhigh", "on", "enabled", "true"}
+_GRADED_EFFORT = {"medium", "high", "max", "xhigh"}
+_RESPONSES_REASONING_PREFIXES = ("gpt-5.6-luna", "gpt-6-luna")
+_RESPONSES_EFFORT_OFF = {"minimal", "off", "none", "disabled", "false"}
 
 
-def _openai_reasoning_extra(reasoning: Optional[str]) -> Optional[dict]:
+def _uses_responses_reasoning(model_key: str) -> bool:
+    ident = f"{model_key} {_upstream_id(model_key)}".lower()
+    return any(p in ident for p in _RESPONSES_REASONING_PREFIXES)
+
+
+def _openai_reasoning_extra(reasoning: Optional[str],
+                            model_key: Optional[str] = None) -> Optional[dict]:
     if not reasoning:
         return None
     r = reasoning.lower()
+    if model_key and _uses_responses_reasoning(model_key):
+        # Responses wire: never send `thinking` (400s). Map levels to effort.
+        if r in _RESPONSES_EFFORT_OFF:
+            return {"reasoning_effort": "none"}
+        if r == "low":
+            return {"reasoning_effort": "low"}
+        if r in _GRADED_EFFORT:
+            return {"reasoning_effort": r}
+        if r in _THINK_ON:
+            return {"reasoning_effort": "medium"}
+        return None
     if r in _THINK_OFF:
         return {"thinking": {"type": "disabled"}}
     if r in _THINK_ON:
@@ -264,12 +287,18 @@ def _openai_reasoning_extra(reasoning: Optional[str]) -> Optional[dict]:
     return None
 
 
-def _merge_reasoning(payload: dict, reasoning: Optional[str]) -> dict:
+def _merge_reasoning(payload: dict, reasoning: Optional[str],
+                     model_key: Optional[str] = None) -> dict:
     """Attach thinking / reasoning_effort unless the body already set them."""
-    extra = _openai_reasoning_extra(reasoning)
-    if not extra:
-        return payload
     out = dict(payload)
+    if model_key and _uses_responses_reasoning(model_key):
+        # Drop incompatible thinking / nested reasoning blobs clients may send.
+        out.pop("thinking", None)
+        if isinstance(out.get("reasoning"), dict):
+            out.pop("reasoning", None)
+    extra = _openai_reasoning_extra(reasoning, model_key)
+    if not extra:
+        return out
     for key, value in extra.items():
         out.setdefault(key, value)
     return out
@@ -383,7 +412,7 @@ async def complete(model_key: str, messages: List[dict], temperature: float,
     if PROVIDERS[provider]["protocol"] == "anthropic":
         return await _anthropic_complete(provider, model_id, messages, temperature, max_tokens, reasoning)
     client = _openai_client(provider)
-    extra = _openai_reasoning_extra(reasoning)
+    extra = _openai_reasoning_extra(reasoning, model_key)
     hdr = _openai_extra_headers(provider)
     kwargs = dict(model=model_id, messages=messages, temperature=temperature, max_tokens=max_tokens)
     if hdr:
@@ -415,7 +444,7 @@ async def stream(model_key: str, messages: List[dict], temperature: float,
         yield await _anthropic_complete(provider, model_id, messages, temperature, max_tokens, reasoning)
         return
     client = _openai_client(provider)
-    extra = _openai_reasoning_extra(reasoning)
+    extra = _openai_reasoning_extra(reasoning, model_key)
     hdr = _openai_extra_headers(provider)
     kwargs = dict(model=model_id, messages=messages, temperature=temperature,
                   max_tokens=max_tokens, stream=True)
@@ -456,7 +485,7 @@ async def forward_chat_json(model_key: str, body: dict, timeout: Optional[float]
     provider, model_id = MODELS[model_key]
     p = PROVIDERS[provider]
     payload = _apply_locked_temperature(model_key, {**body, "model": model_id, "stream": False})
-    payload = _merge_reasoning(payload, reasoning)
+    payload = _merge_reasoning(payload, reasoning, model_key)
     payload.pop("stream_options", None)  # only valid with stream=true; we force stream off here
     headers = _provider_headers(provider)
     url = f"{p['base_url']}/chat/completions"
@@ -483,7 +512,7 @@ async def forward_chat_stream(model_key: str, body: dict,
     provider, model_id = MODELS[model_key]
     p = PROVIDERS[provider]
     payload = _apply_locked_temperature(model_key, {**body, "model": model_id, "stream": True})
-    payload = _merge_reasoning(payload, reasoning)
+    payload = _merge_reasoning(payload, reasoning, model_key)
     headers = _provider_headers(provider)
     url = f"{p['base_url']}/chat/completions"
     last_exc = None

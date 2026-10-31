@@ -1,0 +1,29 @@
+"""OpenAI-Responses Go models reject bare `thinking` — use reasoning_effort."""
+from __future__ import annotations
+
+import providers
+
+
+def test_luna_minimal_uses_reasoning_effort_none():
+    extra = providers._openai_reasoning_extra("minimal", "gpt-5.6-luna")
+    assert extra == {"reasoning_effort": "none"}
+    assert "thinking" not in extra
+
+
+def test_luna_high_uses_reasoning_effort_only():
+    extra = providers._openai_reasoning_extra("high", "gpt-5.6-luna")
+    assert extra == {"reasoning_effort": "high"}
+
+
+def test_deepseek_still_sends_thinking():
+    off = providers._openai_reasoning_extra("minimal", "deepseek-v4-pro")
+    assert off == {"thinking": {"type": "disabled"}}
+    on = providers._openai_reasoning_extra("high", "deepseek-v4-pro")
+    assert on == {"thinking": {"type": "enabled"}, "reasoning_effort": "high"}
+
+
+def test_merge_strips_thinking_for_luna():
+    body = {"messages": [], "thinking": {"type": "enabled"}, "max_tokens": 16}
+    out = providers._merge_reasoning(body, "minimal", "gpt-5.6-luna")
+    assert "thinking" not in out
+    assert out["reasoning_effort"] == "none"
