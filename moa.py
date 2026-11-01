@@ -124,29 +124,45 @@ async def run_moa(messages: List[dict]) -> str:
     proposals = await _run_proposer_layers(messages)
     if not proposals:
         log.warning("all proposers failed; falling back to a direct aggregator call")
+        try:
+            return await providers.complete(
+                config.AGGREGATOR, messages, config.AGGREGATOR_TEMPERATURE,
+                config.AGGREGATOR_MAX_TOKENS,
+                config.reasoning_for(config.AGGREGATOR, config.AGGREGATOR_REASONING),
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("aggregator fallback failed: %s", e)
+            return f"[MOA error: all proposers and aggregator failed: {e}]"
+    agg_messages = build_aggregation_messages(messages, proposals)
+    try:
         return await providers.complete(
-            config.AGGREGATOR, messages, config.AGGREGATOR_TEMPERATURE,
+            config.AGGREGATOR, agg_messages, config.AGGREGATOR_TEMPERATURE,
             config.AGGREGATOR_MAX_TOKENS,
             config.reasoning_for(config.AGGREGATOR, config.AGGREGATOR_REASONING),
         )
-    agg_messages = build_aggregation_messages(messages, proposals)
-    return await providers.complete(
-        config.AGGREGATOR, agg_messages, config.AGGREGATOR_TEMPERATURE,
-        config.AGGREGATOR_MAX_TOKENS,
-        config.reasoning_for(config.AGGREGATOR, config.AGGREGATOR_REASONING),
-    )
+    except Exception as e:  # noqa: BLE001
+        log.warning("aggregator failed: %s", e)
+        # Prefer the best surviving proposal over a hard 500 to the client.
+        return proposals[0] if proposals else f"[MOA error: aggregator failed: {e}]"
 
 
 async def run_moa_stream(messages: List[dict]) -> AsyncIterator[str]:
     """Streaming: proposer layers run first, then the aggregator answer streams."""
     proposals = await _run_proposer_layers(messages)
     agg_messages = build_aggregation_messages(messages, proposals) if proposals else messages
-    async for delta in providers.stream(
-        config.AGGREGATOR, agg_messages, config.AGGREGATOR_TEMPERATURE,
-        config.AGGREGATOR_MAX_TOKENS,
-        config.reasoning_for(config.AGGREGATOR, config.AGGREGATOR_REASONING),
-    ):
-        yield delta
+    try:
+        async for delta in providers.stream(
+            config.AGGREGATOR, agg_messages, config.AGGREGATOR_TEMPERATURE,
+            config.AGGREGATOR_MAX_TOKENS,
+            config.reasoning_for(config.AGGREGATOR, config.AGGREGATOR_REASONING),
+        ):
+            yield delta
+    except Exception as e:  # noqa: BLE001
+        log.warning("aggregator stream failed: %s", e)
+        if proposals:
+            yield proposals[0]
+        else:
+            yield f"[MOA error: aggregator failed: {e}]"
 
 
 # --------------------------------------------------------------------------- #

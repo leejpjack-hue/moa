@@ -10,7 +10,10 @@ Edit `.env`, never this file, to fix a key / URL / model id.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
+import uuid
+from contextvars import ContextVar
 from typing import AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
@@ -25,6 +28,11 @@ _RETRY_EXC = (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError,
 # these reasoning models. Sending 0.3 / 0.7 surfaces:
 #   invalid_request_error invalid temperature: only 1 is allowed for this model
 _TEMP_FIXED_ONE_PREFIXES = ("kimi-k3", "gpt-5.6-luna")
+
+# Per-model output caps (OpenCode Go rejects over-cap max_tokens with HTTP 400).
+_MAX_OUTPUT_TOKENS = {
+    "claude-haiku-5-5": 128_000,
+}
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
@@ -78,10 +86,14 @@ MODELS: Dict[str, Tuple[str, str]] = {
     "glm-5.3":           ("zai",      os.getenv("GLM_53_MODEL",         "glm-5.3")),
     "glm-5.3-flash":     ("zai",      os.getenv("GLM_53_FLASH_MODEL",   "glm-5.3-flash")),
     "deepseek-v4-pro":   ("opencode", os.getenv("DEEPSEEK_PRO_MODEL",   "deepseek-v4-pro")),
-    "deepseek-v4-flash": ("opencode", os.getenv("DEEPSEEK_FLASH_MODEL", "deepseek-v4-flash")),
+    # OpenCode Go dropped deepseek-v4-flash ("Model is unavailable"); alias to v4.1.
+    "deepseek-v4-flash": ("opencode", os.getenv("DEEPSEEK_FLASH_MODEL", "deepseek-v4.1-flash")),
     "deepseek-v4.1-flash": ("opencode", os.getenv("DEEPSEEK_V41_FLASH_MODEL", "deepseek-v4.1-flash")),
-    "mimo-v2.5":         ("opencode", os.getenv("MIMO_MODEL",           "mimo-v2.5")),
+    # mimo-v2.5 is deprecated on Go (410); default upstream is mimo-v2.6-flash.
+    "mimo-v2.5":         ("opencode", os.getenv("MIMO_MODEL",           "mimo-v2.6-flash")),
+    "mimo-v2.6-flash":   ("opencode", os.getenv("MIMO_V26_FLASH_MODEL", "mimo-v2.6-flash")),
     "gpt-5.6-luna":      ("opencode", os.getenv("GPT_LUNA_MODEL",       "gpt-5.6-luna")),
+    "claude-haiku-5-5":  ("opencode", os.getenv("CLAUDE_HAIKU_MODEL",   "claude-haiku-5-5")),
     "mimo-v2.5-pro":     ("opencode", os.getenv("MIMO_PRO_MODEL",       "mimo-v2.5-pro")),
     "kimi-k2.7-code":    ("opencode", os.getenv("KIMI_CODE_MODEL",      "kimi-k2.7-code")),
     "kimi-k3":           ("opencode", os.getenv("KIMI_K3_MODEL",        "kimi-k3")),
@@ -111,6 +123,14 @@ def _coerce_temperature(model_key: str, temperature: Optional[float]) -> Optiona
     return temperature
 
 
+def _clamp_max_tokens(model_key: str, max_tokens: int) -> int:
+    ident = f"{model_key} {_upstream_id(model_key)}".lower()
+    for prefix, cap in _MAX_OUTPUT_TOKENS.items():
+        if prefix in ident:
+            return min(int(max_tokens), cap)
+    return int(max_tokens)
+
+
 def _is_temp_rejected(err: Exception) -> bool:
     msg = str(err).lower()
     return "temperature" in msg and ("only 1" in msg or "invalid temperature" in msg)
@@ -126,6 +146,85 @@ def _apply_locked_temperature(model_key: str, payload: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# OpenCode Go session affinity
+# ---------------------------------------------------------------------------
+# Go returns HTTP 400 MissingSessionID unless every request carries
+# x-opencode-session. Docs also ask for a non-generic User-Agent.
+# https://opencode.ai/v2/docs/console/go/#where-can-i-use-it
+OPENCODE_SESSION_HEADER = "x-opencode-session"
+_OPENCODE_UA = os.getenv("OPENCODE_USER_AGENT", "moa-proxy/1.0")
+_opencode_session: ContextVar[Optional[str]] = ContextVar("opencode_session", default=None)
+
+
+def set_opencode_session(session_id: Optional[str]) -> None:
+    """Bind the session id for this inbound request (and its auxiliary calls)."""
+    _opencode_session.set((session_id or "").strip() or None)
+
+
+def session_id_from_messages(messages: List[dict]) -> str:
+    """Stable opaque id from the conversation seed (first system + first user)."""
+    parts: List[str] = []
+    for role in ("system", "user"):
+        for m in messages:
+            if m.get("role") != role:
+                continue
+            content = m.get("content")
+            if isinstance(content, list):
+                content = "".join(
+                    str(b.get("text", "")) if isinstance(b, dict) else str(b)
+                    for b in content
+                )
+            parts.append(f"{role}:{content or ''}")
+            break
+    seed = "\n".join(parts) if parts else uuid.uuid4().hex
+    digest = hashlib.sha256(seed.encode("utf-8", errors="replace")).hexdigest()[:32]
+    return f"ses_{digest}"
+
+
+def resolve_opencode_session(request_headers: Optional[dict] = None,
+                             messages: Optional[List[dict]] = None) -> str:
+    """Prefer a client-supplied session header, else hash the conversation seed."""
+    if request_headers:
+        for key in (OPENCODE_SESSION_HEADER, "x-session-id", "x-conversation-id"):
+            for hk, hv in request_headers.items():
+                if hk.lower() == key and hv and str(hv).strip():
+                    return str(hv).strip()
+    if messages:
+        return session_id_from_messages(messages)
+    return f"oneshot-{uuid.uuid4().hex[:16]}"
+
+
+def _opencode_session_id() -> str:
+    current = _opencode_session.get()
+    if current:
+        return current
+    # Standalone callers (bench, smoke) with no inbound bind — ephemeral oneshot.
+    return f"oneshot-{uuid.uuid4().hex[:16]}"
+
+
+def _provider_headers(provider: str) -> Dict[str, str]:
+    """Auth + OpenCode-required affinity / UA headers for raw httpx calls."""
+    p = PROVIDERS[provider]
+    headers = {
+        "Authorization": f"Bearer {p['token']}",
+        "Content-Type": "application/json",
+    }
+    if provider == "opencode":
+        headers[OPENCODE_SESSION_HEADER] = _opencode_session_id()
+        headers["User-Agent"] = _OPENCODE_UA
+    return headers
+
+
+def _openai_extra_headers(provider: str) -> Optional[Dict[str, str]]:
+    if provider != "opencode":
+        return None
+    return {
+        OPENCODE_SESSION_HEADER: _opencode_session_id(),
+        "User-Agent": _OPENCODE_UA,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Clients (lazy)
 # ---------------------------------------------------------------------------
 _openai_clients: Dict[str, AsyncOpenAI] = {}
@@ -135,12 +234,17 @@ _http: Optional[httpx.AsyncClient] = None
 def _openai_client(provider: str) -> AsyncOpenAI:
     if provider not in _openai_clients:
         p = PROVIDERS[provider]
-        _openai_clients[provider] = AsyncOpenAI(
+        kwargs: dict = dict(
             base_url=p["base_url"],
             api_key=p["token"] or "sk-noauth",
             timeout=TIMEOUT,
             max_retries=2,
         )
+        if provider == "opencode":
+            # Static UA on the client; session id still goes per-request via
+            # extra_headers because it must stay stable per conversation.
+            kwargs["default_headers"] = {"User-Agent": _OPENCODE_UA}
+        _openai_clients[provider] = AsyncOpenAI(**kwargs)
     return _openai_clients[provider]
 
 
@@ -158,15 +262,47 @@ def _http_client() -> httpx.AsyncClient:
 # APIs also accept `reasoning_effort`. We send both when the level is medium /
 # high / max so gateways that only honor one still get a signal.
 # "minimal"/"low"/"off" => think OFF; "medium"/"high"/"max" => think ON + effort.
+#
+# Exception: some OpenCode Go models reject bare `thinking` on chat/completions
+# (openai-responses for gpt-*-luna; anthropic-messages for claude-haiku-*;
+# gemini-4-argon returns a fast 503 "Endpoint is unavailable" instead of 400).
+# Those accept `reasoning_effort` only: none|low|medium|high|xhigh|max.
 _THINK_OFF = {"minimal", "low", "off", "none", "disabled", "false"}
-_THINK_ON = {"medium", "high", "max", "on", "enabled", "true"}
-_GRADED_EFFORT = {"medium", "high", "max"}
+_THINK_ON = {"medium", "high", "max", "xhigh", "on", "enabled", "true"}
+_GRADED_EFFORT = {"medium", "high", "max", "xhigh"}
+_EFFORT_ONLY_REASONING_PREFIXES = (
+    "gpt-5.6-luna", "gpt-6-luna", "claude-haiku-5-5", "claude-haiku",
+    # Go maps bare `thinking` on Argon to a fast 503 "Endpoint is unavailable".
+    "gemini-4-argon",
+)
+_EFFORT_ONLY_OFF = {"minimal", "off", "none", "disabled", "false"}
 
 
-def _openai_reasoning_extra(reasoning: Optional[str]) -> Optional[dict]:
+def _uses_effort_only_reasoning(model_key: str) -> bool:
+    ident = f"{model_key} {_upstream_id(model_key)}".lower()
+    return any(p in ident for p in _EFFORT_ONLY_REASONING_PREFIXES)
+
+
+# Back-compat alias used by older tests / call sites.
+_uses_responses_reasoning = _uses_effort_only_reasoning
+
+
+def _openai_reasoning_extra(reasoning: Optional[str],
+                            model_key: Optional[str] = None) -> Optional[dict]:
     if not reasoning:
         return None
     r = reasoning.lower()
+    if model_key and _uses_effort_only_reasoning(model_key):
+        # Never send `thinking` (400s). Map levels to effort.
+        if r in _EFFORT_ONLY_OFF:
+            return {"reasoning_effort": "none"}
+        if r == "low":
+            return {"reasoning_effort": "low"}
+        if r in _GRADED_EFFORT:
+            return {"reasoning_effort": r}
+        if r in _THINK_ON:
+            return {"reasoning_effort": "medium"}
+        return None
     if r in _THINK_OFF:
         return {"thinking": {"type": "disabled"}}
     if r in _THINK_ON:
@@ -177,23 +313,73 @@ def _openai_reasoning_extra(reasoning: Optional[str]) -> Optional[dict]:
     return None
 
 
-def _merge_reasoning(payload: dict, reasoning: Optional[str]) -> dict:
+def _merge_reasoning(payload: dict, reasoning: Optional[str],
+                     model_key: Optional[str] = None) -> dict:
     """Attach thinking / reasoning_effort unless the body already set them."""
-    extra = _openai_reasoning_extra(reasoning)
-    if not extra:
-        return payload
     out = dict(payload)
+    if model_key and _uses_effort_only_reasoning(model_key):
+        # Drop incompatible thinking / nested reasoning blobs clients may send.
+        out.pop("thinking", None)
+        if isinstance(out.get("reasoning"), dict):
+            out.pop("reasoning", None)
+    extra = _openai_reasoning_extra(reasoning, model_key)
+    if not extra:
+        return out
     for key, value in extra.items():
         out.setdefault(key, value)
     return out
 
 
+def _textify_content(content) -> str:
+    """Flatten multimodal content blocks to plain text for text-only upstreams.
+
+    z.ai GLM and MiniMax Anthropic reject image_url / non-text parts with HTTP 400.
+    OpenCode Haiku also frequently fails image decode. complete()/stream() always
+    textify; forward_chat_* keep the original body for vision-capable drivers.
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+                continue
+            if not isinstance(block, dict):
+                parts.append(str(block))
+                continue
+            btype = block.get("type")
+            if btype in ("text", "input_text") or ("text" in block and btype is None):
+                parts.append(str(block.get("text") or ""))
+            elif btype in ("image_url", "image", "input_image"):
+                parts.append("[image]")
+            elif btype == "input_file":
+                parts.append("[file]")
+            elif "text" in block:
+                parts.append(str(block.get("text") or ""))
+        return "\n".join(p for p in parts if p)
+    return str(content)
+
+
+def _text_only_messages(messages: List[dict]) -> List[dict]:
+    out: List[dict] = []
+    for m in messages:
+        nm = dict(m)
+        if "content" in nm:
+            nm["content"] = _textify_content(nm.get("content"))
+        out.append(nm)
+    return out
+
+
 def _split_system(messages: List[dict]) -> Tuple[str, List[dict]]:
     system = "\n\n".join(
-        m["content"] for m in messages if m.get("role") == "system" and m.get("content")
+        _textify_content(m["content"])
+        for m in messages if m.get("role") == "system" and m.get("content")
     )
     conv = [
-        {"role": m["role"], "content": m["content"]}
+        {"role": m["role"], "content": _textify_content(m.get("content"))}
         for m in messages
         if m.get("role") in ("user", "assistant")
     ]
@@ -293,11 +479,16 @@ async def complete(model_key: str, messages: List[dict], temperature: float,
     `reasoning` sets thinking effort (see _openai_reasoning_extra)."""
     provider, model_id = MODELS[model_key]
     temperature = _coerce_temperature(model_key, temperature)
+    max_tokens = _clamp_max_tokens(model_key, max_tokens)
+    messages = _text_only_messages(messages)
     if PROVIDERS[provider]["protocol"] == "anthropic":
         return await _anthropic_complete(provider, model_id, messages, temperature, max_tokens, reasoning)
     client = _openai_client(provider)
-    extra = _openai_reasoning_extra(reasoning)
+    extra = _openai_reasoning_extra(reasoning, model_key)
+    hdr = _openai_extra_headers(provider)
     kwargs = dict(model=model_id, messages=messages, temperature=temperature, max_tokens=max_tokens)
+    if hdr:
+        kwargs["extra_headers"] = hdr
     try:
         resp = await client.chat.completions.create(
             **kwargs, **({"extra_body": extra} if extra else {}),
@@ -321,13 +512,18 @@ async def stream(model_key: str, messages: List[dict], temperature: float,
     """Stream content deltas. Anthropic upstreams fall back to one full chunk."""
     provider, model_id = MODELS[model_key]
     temperature = _coerce_temperature(model_key, temperature)
+    max_tokens = _clamp_max_tokens(model_key, max_tokens)
+    messages = _text_only_messages(messages)
     if PROVIDERS[provider]["protocol"] == "anthropic":
         yield await _anthropic_complete(provider, model_id, messages, temperature, max_tokens, reasoning)
         return
     client = _openai_client(provider)
-    extra = _openai_reasoning_extra(reasoning)
+    extra = _openai_reasoning_extra(reasoning, model_key)
+    hdr = _openai_extra_headers(provider)
     kwargs = dict(model=model_id, messages=messages, temperature=temperature,
                   max_tokens=max_tokens, stream=True)
+    if hdr:
+        kwargs["extra_headers"] = hdr
     try:
         s = await client.chat.completions.create(
             **kwargs, **({"extra_body": extra} if extra else {}),
@@ -363,9 +559,11 @@ async def forward_chat_json(model_key: str, body: dict, timeout: Optional[float]
     provider, model_id = MODELS[model_key]
     p = PROVIDERS[provider]
     payload = _apply_locked_temperature(model_key, {**body, "model": model_id, "stream": False})
-    payload = _merge_reasoning(payload, reasoning)
+    if "max_tokens" in payload and payload["max_tokens"] is not None:
+        payload["max_tokens"] = _clamp_max_tokens(model_key, int(payload["max_tokens"]))
+    payload = _merge_reasoning(payload, reasoning, model_key)
     payload.pop("stream_options", None)  # only valid with stream=true; we force stream off here
-    headers = {"Authorization": f"Bearer {p['token']}", "Content-Type": "application/json"}
+    headers = _provider_headers(provider)
     url = f"{p['base_url']}/chat/completions"
     last_exc = None
     for attempt in range(3):
@@ -390,8 +588,10 @@ async def forward_chat_stream(model_key: str, body: dict,
     provider, model_id = MODELS[model_key]
     p = PROVIDERS[provider]
     payload = _apply_locked_temperature(model_key, {**body, "model": model_id, "stream": True})
-    payload = _merge_reasoning(payload, reasoning)
-    headers = {"Authorization": f"Bearer {p['token']}", "Content-Type": "application/json"}
+    if "max_tokens" in payload and payload["max_tokens"] is not None:
+        payload["max_tokens"] = _clamp_max_tokens(model_key, int(payload["max_tokens"]))
+    payload = _merge_reasoning(payload, reasoning, model_key)
+    headers = _provider_headers(provider)
     url = f"{p['base_url']}/chat/completions"
     last_exc = None
     for attempt in range(3):

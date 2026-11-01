@@ -14,13 +14,18 @@ Two tools over your three model providers:
 | MiniMax | **Anthropic** Messages | `https://api.minimaxi.com/anthropic` | `minimax-m3`, `minimax-m3.1-flash` |
 | MiniMax OpenAI | OpenAI | `https://api.minimaxi.com/v1` | `minimax-m3-oai`, `minimax-m3.1-flash-oai` |
 | z.ai (GLM Coding Plan) | OpenAI | `https://api.z.ai/api/coding/paas/v4` | `glm-5.2`, `glm-5.3`, `glm-5.3-flash` |
-| OpenCode Go ("opencode go") | OpenAI | `https://opencode.ai/zen/go/v1` | `deepseek-v4-pro`, `deepseek-v4-flash`, `deepseek-v4.1-flash`, `gemini-4-argon`, `mimo-v2.5`, `qwen3.7-plus` |
+| OpenCode Go ("opencode go") | OpenAI | `https://opencode.ai/zen/go/v1` | `deepseek-v4-pro`, `deepseek-v4.1-flash`, `gemini-4-argon`, `claude-haiku-5-5`, `mimo-v2.6-flash`, `qwen3.7-plus` |
 
 Keys are already in `.env`. These are the **subscription** endpoints (z.ai Coding
 Plan and OpenCode Go), *not* the pay-per-token ones — pointing a valid key at the
 wrong base URL returns "insufficient balance". All six models were verified
 generating live on 2026-06-20. `python bench.py list-models` prints the full
 catalog if you want to swap any id in `.env`.
+
+OpenCode Go requires an `x-opencode-session` header on every request (HTTP 400
+`MissingSessionID` without it). The proxy binds one per inbound call — client
+header if present, otherwise a stable hash of the conversation seed — and
+forwards it on all OpenCode upstreams along with `User-Agent: moa-proxy/1.0`.
 
 `minimax-m3.1-flash`, `minimax-m3.1-flash-oai`, `deepseek-v4.1-flash`,
 `glm-5.3-flash`, and `gemini-4-argon` ship with placeholder upstream ids.
@@ -31,10 +36,11 @@ Leave `MINIMAX_MODEL`, `MINIMAX_OAI_MODEL`, `DEEPSEEK_FLASH_MODEL`, and
 `GLM_53_MODEL` on the ids the other modes already use. `gemini-4-argon` is
 registered on OpenCode Go.
 
-> **Note:** "deepseek flash 4" is the id `deepseek-v4-flash`. The reasoning models
-> (deepseek / glm / mimo) need a real token budget — with a tiny `max_tokens` they
-> spend it all "thinking" and return an empty answer. The benchmark default of
-> 1024 is fine.
+> **Note:** OpenCode Go retired `deepseek-v4-flash` (HTTP 400 "Model is unavailable").
+> The logical key still exists but aliases to upstream `deepseek-v4.1-flash`. Prefer
+> `deepseek-v4.1-flash` in new config. The reasoning models (deepseek / glm / mimo)
+> need a real token budget — with a tiny `max_tokens` they spend it all "thinking"
+> and return an empty answer. The benchmark default of 1024 is fine.
 
 ## Setup
 
@@ -143,7 +149,7 @@ DIFFGATE_DRIVER=minimax-m3.1-flash-oai
 DIFFGATE_PANEL=deepseek-v4.1-flash
 DIFFGATE_JUDGE=glm-5.3-flash
 DIFFGATE_JUDGE2=gemini-4-argon
-DIFFGATE_DIFFICULTY_MODEL=deepseek-v4-flash
+DIFFGATE_DIFFICULTY_MODEL=deepseek-v4.1-flash
 DIFFGATE_THRESHOLD=6
 DIFFGATE_JUDGE_ROUNDS=2
 DIFFGATE_PROPOSE_TIMEOUT=240
@@ -161,7 +167,7 @@ Default reasoning for those keys is **max** for MiniMax M3.1, Deepseek flash V4.
 Set the panel + judge in `.env` (current default = your Fusion-style recipe):
 
 ```
-MOA_PROPOSERS=minimax-m3,mimo-v2.5,deepseek-v4-flash
+MOA_PROPOSERS=minimax-m3.1-flash,claude-haiku-5-5,deepseek-v4.1-flash
 MOA_AGGREGATOR=deepseek-v4-pro
 MOA_PROPOSER_REASONING=minimal     # panel thinks off
 MOA_AGGREGATOR_REASONING=high      # judge thinks hard

@@ -403,6 +403,12 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     if not messages:
         raise HTTPException(status_code=400, detail="`messages` is required")
 
+    # OpenCode Go requires x-opencode-session on every upstream call. Bind once
+    # per inbound request so panel / difficulty / summary share affinity.
+    providers.set_opencode_session(
+        providers.resolve_opencode_session(dict(request.headers), messages)
+    )
+
     stream = bool(body.get("stream", False))
     model_name = body.get("model", config.VIRTUAL_MODEL_NAME)
     cid = "chatcmpl-" + uuid.uuid4().hex
