@@ -133,7 +133,7 @@ or in `.env`: `MOA_PROPOSER_REASONING`, `MOA_AGGREGATOR_REASONING`,
 
 Set `MOA_TOOL_MODE=diffgate`. Point the client at `http://localhost:8000/v1` with model `moa-best`, and send `tools` as usual.
 
-The first step of a turn forwards `DIFFGATE_DRIVER`. The default key is `minimax-m3.1-flash-oai`. After a tool result, `DIFFGATE_DIFFICULTY_MODEL` scores the next step from 1 to 10, once for that turn. `DIFFGATE_JUDGE` reviews the proposed calls as JSON. The default key is `glm-5.3-flash`. It uses the same sound-next-step bar as Jev. This mode never calls `jev_systemone`. When the score is greater than `DIFFGATE_THRESHOLD`, `DIFFGATE_JUDGE2` also checks those calls and the previous tool step. The default key is `deepseek-v4.1-flash` (Gemini Argon on Go is often 503), and the default threshold is 6. A score of 6 uses the first judge only. The call ships when every judge on that list approves.
+The first step of a turn forwards `DIFFGATE_DRIVER`. The default key is `minimax-m3.1-flash-oai`. After a tool result, `DIFFGATE_DIFFICULTY_MODEL` scores the next step from 1 to 10, once for that turn. `DIFFGATE_JUDGE` reviews the proposed calls as JSON. The default key is `glm-5.3-flash`. It uses the same sound-next-step bar as Jev. This mode never calls `jev_systemone`. When the score is greater than `DIFFGATE_THRESHOLD`, `DIFFGATE_JUDGE2` also checks those calls and the previous tool step. The default key is `gemini-4-argon`, and the default threshold is 6. A score of 6 uses the first judge only. The call ships when every judge on that list approves.
 
 A proposal with no tool call runs `DIFFGATE_PANEL`, default `deepseek-v4.1-flash`, and then `AGGREGATOR` on the 3-outcome prompt. The driver text is Candidate A.
 
@@ -148,7 +148,7 @@ MOA_TOOL_MODE=diffgate
 DIFFGATE_DRIVER=minimax-m3.1-flash-oai
 DIFFGATE_PANEL=deepseek-v4.1-flash
 DIFFGATE_JUDGE=glm-5.3-flash
-DIFFGATE_JUDGE2=deepseek-v4.1-flash
+DIFFGATE_JUDGE2=gemini-4-argon
 DIFFGATE_DIFFICULTY_MODEL=deepseek-v4.1-flash
 DIFFGATE_THRESHOLD=6
 DIFFGATE_JUDGE_ROUNDS=2
