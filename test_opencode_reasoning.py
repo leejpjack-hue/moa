@@ -41,3 +41,13 @@ def test_haiku_uses_effort_only():
 def test_haiku_max_tokens_clamped():
     assert providers._clamp_max_tokens("claude-haiku-5-5", 131072) == 128000
     assert providers._clamp_max_tokens("deepseek-v4-pro", 131072) == 131072
+
+
+def test_argon_uses_effort_only():
+    assert providers._openai_reasoning_extra("minimal", "gemini-4-argon") == {
+        "reasoning_effort": "none",
+    }
+    assert providers._openai_reasoning_extra("high", "gemini-4-argon") == {
+        "reasoning_effort": "high",
+    }
+    assert "thinking" not in (providers._openai_reasoning_extra("high", "gemini-4-argon") or {})

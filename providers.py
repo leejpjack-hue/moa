@@ -264,13 +264,16 @@ def _http_client() -> httpx.AsyncClient:
 # "minimal"/"low"/"off" => think OFF; "medium"/"high"/"max" => think ON + effort.
 #
 # Exception: some OpenCode Go models reject bare `thinking` on chat/completions
-# (openai-responses for gpt-*-luna; anthropic-messages for claude-haiku-*).
+# (openai-responses for gpt-*-luna; anthropic-messages for claude-haiku-*;
+# gemini-4-argon returns a fast 503 "Endpoint is unavailable" instead of 400).
 # Those accept `reasoning_effort` only: none|low|medium|high|xhigh|max.
 _THINK_OFF = {"minimal", "low", "off", "none", "disabled", "false"}
 _THINK_ON = {"medium", "high", "max", "xhigh", "on", "enabled", "true"}
 _GRADED_EFFORT = {"medium", "high", "max", "xhigh"}
 _EFFORT_ONLY_REASONING_PREFIXES = (
     "gpt-5.6-luna", "gpt-6-luna", "claude-haiku-5-5", "claude-haiku",
+    # Go maps bare `thinking` on Argon to a fast 503 "Endpoint is unavailable".
+    "gemini-4-argon",
 )
 _EFFORT_ONLY_OFF = {"minimal", "off", "none", "disabled", "false"}
 
