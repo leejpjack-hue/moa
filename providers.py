@@ -58,6 +58,12 @@ PROVIDERS: Dict[str, dict] = {
         "base_url": os.getenv("OPENCODE_BASE_URL", "https://opencode.ai/zen/go/v1"),
         "token": os.getenv("OPENCODE_API_KEY", ""),
     },
+    # Local llama.cpp / llama-server (OpenAI-compatible). Default: Qwen4-35B-A3B-Lite on :8080.
+    "local": {
+        "protocol": "openai",
+        "base_url": os.getenv("LOCAL_LLM_BASE_URL", "http://127.0.0.1:8080/v1"),
+        "token": os.getenv("LOCAL_LLM_API_KEY", "local"),
+    },
 }
 
 # ---------------------------------------------------------------------------
@@ -87,6 +93,8 @@ MODELS: Dict[str, Tuple[str, str]] = {
     "kimi-k3":           ("opencode", os.getenv("KIMI_K3_MODEL",        "kimi-k3")),
     "qwen3.7-plus":      ("opencode", os.getenv("QWEN_MODEL",           "qwen3.7-plus")),
     "gemini-4-argon":    ("opencode", os.getenv("GEMINI_4_ARGON_MODEL", "gemini-4-argon")),
+    # Local Qwen4 Lite via llama-server (--alias Qwen4-35B-A3B-Lite). Use as MOA_DRIVER.
+    "qwen4-35b-a3b-lite": ("local", os.getenv("QWEN4_LITE_MODEL", "Qwen4-35B-A3B-Lite")),
 }
 
 
