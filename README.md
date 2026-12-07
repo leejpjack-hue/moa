@@ -156,6 +156,33 @@ DIFFGATE_GEMINI_ARGON_REASONING=high
 
 Default reasoning for those keys is **max** for MiniMax M3.1, Deepseek flash V4.1, and GLM 5.3 Flash, and **high** for Gemini 4 Argon. The proxy sends both `thinking.type=enabled` and `reasoning_effort` so gateways that honor either still get the level.
 
+## Local driver: Qwen4-35B-A3B-Lite (llama.cpp)
+
+To drive the tool loop with a local GGUF (Fusion-style `MOA_TOOL_MODE=driver`):
+
+1. Put the IQ2_XXS weights under `~/models/qwen4-lite/` (same layout as the Drive
+   `qwen4-lite/models` folder, or Hugging Face `Poindexter-Labs/Qwen4-35B-A3B-Lite`).
+2. Install `llama-server` b13005 (Ubuntu x64 CPU build is fine without a GPU).
+3. Start the local OpenAI-compatible server on **:8080** (MOA keeps **:8000**):
+
+```bash
+CTX=4096 ./scripts/run_qwen4_lite_cpu.sh ~/models/qwen4-lite
+```
+
+4. Point the recipe at it in `.env`:
+
+```
+LOCAL_LLM_BASE_URL=http://127.0.0.1:8080/v1
+LOCAL_LLM_API_KEY=local
+QWEN4_LITE_MODEL=Qwen4-35B-A3B-Lite
+MOA_TOOL_MODE=driver
+MOA_DRIVER=qwen4-35b-a3b-lite
+```
+
+On CPU-only machines use a small context (`CTX=4096`) and leave MTP off. The
+logical model key `qwen4-35b-a3b-lite` is registered in `providers.py` against
+the `local` OpenAI provider.
+
 ## Proxy — serve the winning combination
 
 Set the panel + judge in `.env` (current default = your Fusion-style recipe):
