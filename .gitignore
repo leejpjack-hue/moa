@@ -6,8 +6,10 @@
 __pycache__/
 *.pyc
 
-# Benchmark output
+# Benchmark output & cache
 results/
+.bench_cache/
+.pytest_cache/
 
 # OS / editor
 .DS_Store

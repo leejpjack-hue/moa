@@ -1,0 +1,384 @@
+{
+  "designs": [
+    {
+      "name": "baseline:minimax-m4",
+      "kind": "single",
+      "description": "Single baseline: MiniMax-M4 (MiniMax Token Plan, minimal reasoning)",
+      "params": {"model": "minimax-m4", "reasoning": "minimal", "temperature": 0.2, "max_tokens": 12288}
+    },
+    {
+      "name": "baseline:minimax-m3",
+      "kind": "single",
+      "description": "Single baseline: MiniMax-M3 (MiniMax Token Plan, minimal reasoning)",
+      "params": {"model": "minimax-m3", "reasoning": "minimal", "temperature": 0.2, "max_tokens": 12288}
+    },
+    {
+      "name": "baseline:glm-5.3-go",
+      "kind": "single",
+      "description": "Single baseline: GLM-5.3 (OpenCode Go, medium reasoning)",
+      "params": {"model": "glm-5.3-go", "reasoning": "medium", "temperature": 0.2, "max_tokens": 12288}
+    },
+    {
+      "name": "baseline:glm-5.3-flash-go",
+      "kind": "single",
+      "description": "Single baseline: GLM-5.3-Flash (OpenCode Go, medium reasoning)",
+      "params": {"model": "glm-5.3-flash-go", "reasoning": "medium", "temperature": 0.2, "max_tokens": 12288}
+    },
+    {
+      "name": "baseline:deepseek-v4-pro",
+      "kind": "single",
+      "description": "Single baseline: DeepSeek-V4-Pro (OpenCode Go, minimal reasoning)",
+      "params": {"model": "deepseek-v4-pro", "reasoning": "minimal", "temperature": 0.2, "max_tokens": 12288}
+    },
+    {
+      "name": "baseline:qwen4-max",
+      "kind": "single",
+      "description": "Single baseline: Qwen4-Max (OpenCode Go, medium reasoning)",
+      "params": {"model": "qwen4-max", "reasoning": "medium", "temperature": 0.2, "max_tokens": 12288}
+    },
+    {
+      "name": "baseline:gpt-6-luna",
+      "kind": "single",
+      "description": "Single baseline: GPT-6-Luna (OpenCode Go, medium reasoning)",
+      "params": {"model": "gpt-6-luna", "reasoning": "medium", "temperature": 0.2, "max_tokens": 12288}
+    },
+    {
+      "name": "exp:classic-essay",
+      "kind": "classic_essay",
+      "description": "Original repo essay/tables prompt: [M3, GLM-5.3-Flash, DeepSeek-V4-Pro] => GLM-5.3-Go",
+      "params": {
+        "proposers": ["minimax-m3", "glm-5.3-flash-go", "deepseek-v4-pro"],
+        "aggregator": "glm-5.3-go",
+        "proposer_reasoning": "minimal",
+        "proposer_temp": 0.2,
+        "proposer_max_tokens": 12288,
+        "agg_reasoning": "medium",
+        "agg_max_tokens": 12288,
+        "layers": 1
+      }
+    },
+    {
+      "name": "exp:classic-code-glm53",
+      "kind": "classic_code",
+      "description": "Code-only 1-layer MoA: [M3, GLM-5.3-Flash, DeepSeek-V4-Pro] => GLM-5.3-Go",
+      "params": {
+        "proposers": ["minimax-m3", "glm-5.3-flash-go", "deepseek-v4-pro"],
+        "aggregator": "glm-5.3-go",
+        "proposer_reasoning": "minimal",
+        "proposer_temp": 0.2,
+        "proposer_max_tokens": 12288,
+        "agg_reasoning": "medium",
+        "agg_max_tokens": 12288,
+        "layers": 1
+      }
+    },
+    {
+      "name": "exp:classic-code-qwen4",
+      "kind": "classic_code",
+      "description": "Code-only 1-layer MoA (Qwen4-Max agg): [M3, GLM-5.3-Flash, DeepSeek-V4-Pro] => Qwen4-Max",
+      "params": {
+        "proposers": ["minimax-m3", "glm-5.3-flash-go", "deepseek-v4-pro"],
+        "aggregator": "qwen4-max",
+        "proposer_reasoning": "minimal",
+        "proposer_temp": 0.2,
+        "proposer_max_tokens": 12288,
+        "agg_reasoning": "medium",
+        "agg_max_tokens": 12288,
+        "layers": 1
+      }
+    },
+    {
+      "name": "exp:3outcome-code",
+      "kind": "three_outcome_code",
+      "description": "3-outcome synthesis: Candidate A=M4 + [GLM-5.3-Flash, DeepSeek-V4-Pro] => GLM-5.3-Go",
+      "params": {
+        "primary": "minimax-m4",
+        "others": ["glm-5.3-flash-go", "deepseek-v4-pro"],
+        "aggregator": "glm-5.3-go",
+        "primary_reasoning": "minimal",
+        "other_reasoning": "minimal",
+        "proposer_temp": 0.2,
+        "proposer_max_tokens": 12288,
+        "agg_reasoning": "medium",
+        "agg_max_tokens": 12288
+      }
+    },
+    {
+      "name": "exp:jev-select-flagship",
+      "kind": "jev_select",
+      "description": "TypeSafe Jev selector over [M4, GLM-5.3-Go, DeepSeek-V4-Pro, Qwen4-Max] (0 agg tokens)",
+      "params": {
+        "proposers": ["minimax-m4", "glm-5.3-go", "deepseek-v4-pro", "qwen4-max"],
+        "per_model_reasoning": {
+          "minimax-m4": "minimal",
+          "glm-5.3-go": "medium",
+          "deepseek-v4-pro": "minimal",
+          "qwen4-max": "medium"
+        },
+        "proposer_temp": 0.2,
+        "proposer_max_tokens": 12288
+      }
+    },
+    {
+      "name": "exp:jev-select-fast",
+      "kind": "jev_select",
+      "description": "TypeSafe Jev selector over cheap/fast [M3, GLM-5.3-Flash, GPT-6-Luna] (0 agg tokens)",
+      "params": {
+        "proposers": ["minimax-m3", "glm-5.3-flash-go", "gpt-6-luna"],
+        "per_model_reasoning": {
+          "minimax-m3": "minimal",
+          "glm-5.3-flash-go": "medium",
+          "gpt-6-luna": "medium"
+        },
+        "proposer_temp": 0.2,
+        "proposer_max_tokens": 12288
+      }
+    },
+    {
+      "name": "exp:jev-top2-agg",
+      "kind": "jev_top2_agg",
+      "description": "Jev ranks top-2 from [M4, GLM-5.3-Go, DeepSeek-V4-Pro, Qwen4-Max] => GLM-5.3-Go synthesizes",
+      "params": {
+        "proposers": ["minimax-m4", "glm-5.3-go", "deepseek-v4-pro", "qwen4-max"],
+        "per_model_reasoning": {
+          "minimax-m4": "minimal",
+          "glm-5.3-go": "medium",
+          "deepseek-v4-pro": "minimal",
+          "qwen4-max": "medium"
+        },
+        "aggregator": "glm-5.3-go",
+        "proposer_temp": 0.2,
+        "proposer_max_tokens": 12288,
+        "agg_reasoning": "medium",
+        "agg_max_tokens": 12288
+      }
+    },
+    {
+      "name": "exp:jev-escalate",
+      "kind": "jev_escalate",
+      "description": "Adaptive MoA: GLM-5.3-Flash drafts -> Jev checks soundness -> escalates to [M4, DS-V4-Pro] => GLM-5.3-Go",
+      "params": {
+        "fast_model": "glm-5.3-flash-go",
+        "fast_reasoning": "medium",
+        "fast_max_tokens": 12288,
+        "others": ["minimax-m4", "deepseek-v4-pro"],
+        "aggregator": "glm-5.3-go",
+        "proposer_reasoning": "minimal",
+        "proposer_temp": 0.2,
+        "proposer_max_tokens": 12288,
+        "agg_reasoning": "medium",
+        "agg_max_tokens": 12288,
+        "escalate_min_noul": 0.78,
+        "escalate_max_diff": 6.5
+      }
+    },
+    {
+      "name": "exp:critique-refine",
+      "kind": "critique_refine",
+      "description": "Cross-provider adversarial review: M3 drafts -> GLM-5.3-Go critiques -> M3 patches",
+      "params": {
+        "primary": "minimax-m3",
+        "critic": "glm-5.3-go",
+        "refiner": "minimax-m3",
+        "primary_reasoning": "minimal",
+        "critic_reasoning": "medium",
+        "refiner_reasoning": "minimal",
+        "max_tokens": 12288
+      }
+    },
+    {
+      "name": "exp:2layer-fast",
+      "kind": "classic_code",
+      "description": "2-layer refinement over fast panel [M3, GLM-5.3-Flash, DeepSeek-V4-Pro] => GLM-5.3-Go",
+      "params": {
+        "proposers": ["minimax-m3", "glm-5.3-flash-go", "deepseek-v4-pro"],
+        "aggregator": "glm-5.3-go",
+        "proposer_reasoning": "minimal",
+        "proposer_temp": 0.2,
+        "proposer_max_tokens": 12288,
+        "agg_reasoning": "medium",
+        "agg_max_tokens": 12288,
+        "layers": 2
+      }
+    },
+    {
+      "name": "hard:classic-code-gpt6",
+      "kind": "classic_code",
+      "description": "HARD 1-layer code MoA: [GPT-6-Luna, GLM-5.3-Flash, DeepSeek-V4-Pro] => GPT-6-Luna",
+      "params": {
+        "proposers": ["gpt-6-luna", "glm-5.3-flash-go", "deepseek-v4-pro"],
+        "aggregator": "gpt-6-luna",
+        "proposer_reasoning": "minimal",
+        "proposer_temp": 0.2,
+        "proposer_max_tokens": 12288,
+        "agg_reasoning": "medium",
+        "agg_max_tokens": 12288,
+        "layers": 1
+      }
+    },
+    {
+      "name": "hard:classic-essay-gpt6",
+      "kind": "classic_essay",
+      "description": "HARD original essay/tables prompt: [GPT-6-Luna, GLM-5.3-Flash, DeepSeek-V4-Pro] => GPT-6-Luna",
+      "params": {
+        "proposers": ["gpt-6-luna", "glm-5.3-flash-go", "deepseek-v4-pro"],
+        "aggregator": "gpt-6-luna",
+        "proposer_reasoning": "minimal",
+        "proposer_temp": 0.2,
+        "proposer_max_tokens": 12288,
+        "agg_reasoning": "medium",
+        "agg_max_tokens": 12288,
+        "layers": 1
+      }
+    },
+    {
+      "name": "hard:3outcome-gpt6",
+      "kind": "three_outcome_code",
+      "description": "HARD 3-outcome synthesis: Candidate A=GPT-6-Luna + [Qwen4-Max, DeepSeek-V4-Pro] => GPT-6-Luna",
+      "params": {
+        "primary": "gpt-6-luna",
+        "others": ["qwen4-max", "deepseek-v4-pro"],
+        "aggregator": "gpt-6-luna",
+        "primary_reasoning": "medium",
+        "other_reasoning": "minimal",
+        "proposer_temp": 0.2,
+        "proposer_max_tokens": 12288,
+        "agg_reasoning": "medium",
+        "agg_max_tokens": 12288
+      }
+    },
+    {
+      "name": "hard:jev-select",
+      "kind": "jev_select",
+      "description": "HARD TypeSafe Jev selector over [GPT-6-Luna, Qwen4-Max, GLM-5.3-Flash, DeepSeek-V4-Pro] (0 agg tok)",
+      "params": {
+        "proposers": ["gpt-6-luna", "qwen4-max", "glm-5.3-flash-go", "deepseek-v4-pro"],
+        "per_model_reasoning": {
+          "gpt-6-luna": "medium",
+          "qwen4-max": "medium",
+          "glm-5.3-flash-go": "medium",
+          "deepseek-v4-pro": "minimal"
+        },
+        "proposer_temp": 0.2,
+        "proposer_max_tokens": 12288
+      }
+    },
+    {
+      "name": "hard:jev-top2-gpt6",
+      "kind": "jev_top2_agg",
+      "description": "HARD Jev top-2 from [GPT-6-Luna, Qwen4-Max, GLM-5.3-Flash, DeepSeek-V4-Pro] => GPT-6-Luna",
+      "params": {
+        "proposers": ["gpt-6-luna", "qwen4-max", "glm-5.3-flash-go", "deepseek-v4-pro"],
+        "per_model_reasoning": {
+          "gpt-6-luna": "medium",
+          "qwen4-max": "medium",
+          "glm-5.3-flash-go": "medium",
+          "deepseek-v4-pro": "minimal"
+        },
+        "aggregator": "gpt-6-luna",
+        "proposer_temp": 0.2,
+        "proposer_max_tokens": 12288,
+        "agg_reasoning": "medium",
+        "agg_max_tokens": 12288
+      }
+    },
+    {
+      "name": "hard:critique-refine-gpt6",
+      "kind": "critique_refine",
+      "description": "HARD adversarial review: GPT-6-Luna drafts -> GLM-5.3-Flash critiques -> GPT-6-Luna patches",
+      "params": {
+        "primary": "gpt-6-luna",
+        "critic": "glm-5.3-flash-go",
+        "refiner": "gpt-6-luna",
+        "primary_reasoning": "medium",
+        "critic_reasoning": "medium",
+        "refiner_reasoning": "medium",
+        "max_tokens": 12288
+      }
+    },
+    {
+      "name": "exp-agent:passthrough-m3",
+      "kind": "agent_passthrough",
+      "description": "Agentic baseline: MiniMax-M3-OAI directly drives tools",
+      "params": {"driver": "minimax-m3-oai", "reasoning": "minimal"}
+    },
+    {
+      "name": "exp-agent:passthrough-glm53-flash",
+      "kind": "agent_passthrough",
+      "description": "Agentic baseline: GLM-5.3-Flash on OpenCode Go directly drives tools",
+      "params": {"driver": "glm-5.3-flash-go", "reasoning": "medium"}
+    },
+    {
+      "name": "exp-agent:passthrough-gpt6-luna",
+      "kind": "agent_passthrough",
+      "description": "Agentic baseline: GPT-6-Luna on OpenCode Go directly drives tools",
+      "params": {"driver": "gpt-6-luna", "reasoning": "medium"}
+    },
+    {
+      "name": "exp-agent:m3judge-jev",
+      "kind": "agent_m3judge",
+      "description": "Repo m3judge: MiniMax-M3-OAI + TypeSafe Jev tool gate + 3-outcome final (GLM-5.3-Go)",
+      "params": {
+        "driver": "minimax-m3-oai",
+        "fallback": "minimax-m2.7",
+        "summarizer": "deepseek-v4.1-flash",
+        "panel_others": ["glm-5.3-flash-go", "gpt-6-luna"],
+        "aggregator": "glm-5.3-go",
+        "judge_rounds": 2,
+        "driver_reasoning": "minimal",
+        "agg_reasoning": "medium",
+        "timeout": 90
+      }
+    },
+    {
+      "name": "exp-agent:diffgate-clean",
+      "kind": "agent_diffgate",
+      "description": "Policy-clean diffgate (no Argon/Kimi/GLM-4): M3-OAI driver, DS-V4.1-Flash diff, GLM-5.3-Flash J1, GLM-5.3-Go J2",
+      "params": {
+        "driver": "minimax-m3-oai",
+        "fallback": "minimax-m2.7",
+        "summarizer": "deepseek-v4.1-flash",
+        "difficulty_model": "deepseek-v4.1-flash",
+        "judge1": "glm-5.3-flash-go",
+        "judge2": "glm-5.3-go",
+        "threshold": 6,
+        "panel": ["glm-5.3-flash-go"],
+        "aggregator": "glm-5.3-go",
+        "judge_rounds": 2,
+        "driver_reasoning": "minimal",
+        "agg_reasoning": "medium",
+        "timeout": 90
+      }
+    },
+    {
+      "name": "exp-agent:diffgate-jev",
+      "kind": "agent_diffgate_jev",
+      "description": "Hybrid diffgate+Jev: M3-OAI driver, Jev=J1+difficulty, GLM-5.3-Go=J2 only when diff>6",
+      "params": {
+        "driver": "minimax-m3-oai",
+        "fallback": "minimax-m2.7",
+        "summarizer": "deepseek-v4.1-flash",
+        "judge2": "glm-5.3-go",
+        "threshold": 6,
+        "panel": ["glm-5.3-flash-go", "gpt-6-luna"],
+        "aggregator": "glm-5.3-go",
+        "judge_rounds": 2,
+        "driver_reasoning": "minimal",
+        "agg_reasoning": "medium",
+        "timeout": 90
+      }
+    },
+    {
+      "name": "exp-agent:driver",
+      "kind": "agent_driver",
+      "description": "Fusion driver: GLM-5.3-Flash runs tools; panel + GLM-5.3-Go synthesize final",
+      "params": {
+        "driver": "glm-5.3-flash-go",
+        "panel": ["minimax-m3", "gpt-6-luna"],
+        "aggregator": "glm-5.3-go",
+        "driver_reasoning": "medium",
+        "agg_reasoning": "medium"
+      }
+    }
+  ]
+}

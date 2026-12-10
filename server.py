@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 import config
 import moa
+import moa_designs
 import providers
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -88,15 +89,22 @@ async def health():
 @app.get("/v1/models")
 async def list_models(authorization: Optional[str] = Header(default=None)):
     _check_auth(authorization)
-    return {
-        "object": "list",
-        "data": [{
-            "id": config.VIRTUAL_MODEL_NAME,
+    now = int(time.time())
+    items = [{
+        "id": config.VIRTUAL_MODEL_NAME,
+        "object": "model",
+        "created": now,
+        "owned_by": "moa",
+    }]
+    for name in sorted(moa_designs.DESIGNS):
+        route_id = name if (name.startswith("baseline:") or name.startswith("agent:")) else f"design:{name}"
+        items.append({
+            "id": route_id,
             "object": "model",
-            "created": int(time.time()),
-            "owned_by": "moa",
-        }],
-    }
+            "created": now,
+            "owned_by": "moa-design",
+        })
+    return {"object": "list", "data": items}
 
 
 def _last_user_preview(messages, n: int = 140) -> str:
@@ -394,8 +402,107 @@ async def _handle_tools(body, messages, stream, cid, created, model_name):
     return JSONResponse(await providers.forward_chat_json(send_to, send_body))
 
 
+def _is_named_design(model_name: str) -> bool:
+    if not model_name or model_name == config.VIRTUAL_MODEL_NAME:
+        return False
+    return (
+        model_name.startswith("baseline:")
+        or model_name.startswith("design:")
+        or model_name.startswith("agent:")
+        or model_name in moa_designs.DESIGNS
+    )
+
+
+async def _handle_named_design(model_name: str, body: dict, messages, stream: bool,
+                               cid: str, created: int):
+    """Route `baseline:<model>`, `design:<name>`, or `agent:<name>` through moa_designs.
+
+    Allows any external OpenAI-compatible coding benchmark tool (EvalPlus, BigCodeBench,
+    LiveCodeBench, Aider, Inspect AI, mini-SWE-agent) to evaluate different single models
+    and MoA topologies against one server instance while enforcing OpenCode Go policy.
+    """
+    try:
+        spec = moa_designs.resolve_design(model_name)
+        spec.validate_policy()
+    except (ValueError, PermissionError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    prompt = _last_user_preview(messages)
+    log.info("route=NAMED-DESIGN name=%s kind=%s tools=%d stream=%s prompt=%r",
+             spec.name, spec.kind, len(body.get("tools") or []), stream, prompt)
+
+    if spec.is_agentic():
+        with providers.usage_scope() as usage:
+            resp_json, _meta = await moa_designs.run_agent_turn_design(spec, body)
+        if not stream:
+            out = dict(resp_json)
+            out["model"] = model_name
+            out["usage"] = {
+                "prompt_tokens": usage["prompt_tokens"],
+                "completion_tokens": usage["completion_tokens"],
+                "total_tokens": usage["total_tokens"],
+            }
+            return JSONResponse(out)
+        choice = resp_json["choices"][0]
+        msg = choice["message"]
+
+        async def _agent_sse():
+            yield _sse_chunk(cid, created, model_name, role="assistant")
+            if msg.get("content"):
+                yield _sse_chunk(cid, created, model_name, content=msg["content"])
+            if msg.get("tool_calls"):
+                yield _sse_chunk(cid, created, model_name, tool_calls=msg["tool_calls"])
+            yield _sse_chunk(cid, created, model_name, finish=choice.get("finish_reason") or "stop")
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(_agent_sse(), media_type="text/event-stream")
+
+    if stream:
+        async def _single_sse():
+            yield _sse_chunk(cid, created, model_name, role="assistant")
+            try:
+                answer = ""
+                async for kind, val in _with_heartbeats(moa_designs.run_single_turn_design(spec, messages)):
+                    if kind == "hb":
+                        yield HEARTBEAT
+                    else:
+                        answer, _meta = val
+                if answer:
+                    yield _sse_chunk(cid, created, model_name, content=answer)
+            except Exception as e:  # noqa: BLE001
+                log.exception("named design stream error")
+                yield _sse_chunk(cid, created, model_name, content=f"\n\n[MOA error: {e}]")
+            yield _sse_chunk(cid, created, model_name, finish="stop")
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(_single_sse(), media_type="text/event-stream")
+
+    with providers.usage_scope() as usage:
+        answer, _meta = await moa_designs.run_single_turn_design(spec, messages)
+    return JSONResponse({
+        "id": cid,
+        "object": "chat.completion",
+        "created": created,
+        "model": model_name,
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": answer},
+            "finish_reason": "stop",
+        }],
+        "usage": {
+            "prompt_tokens": usage["prompt_tokens"],
+            "completion_tokens": usage["completion_tokens"],
+            "total_tokens": usage["total_tokens"],
+        },
+    })
+
+
 @app.post("/v1/chat/completions")
-async def chat_completions(request: Request, authorization: Optional[str] = Header(default=None)):
+async def chat_completions(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+    x_opencode_session: Optional[str] = Header(default=None, alias="x-opencode-session"),
+):
     _check_auth(authorization)
 
     body = await request.json()
@@ -408,45 +515,50 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     cid = "chatcmpl-" + uuid.uuid4().hex
     created = int(time.time())
 
-    # Agentic / tool-calling turns. Routed per config.TOOL_MODE — "driver" keeps
-    # the judge OUT of the tool loop (Fusion-style), using it only to synthesize
-    # final answers.
-    if body.get("tools") and providers.supports_passthrough(config.MOA_DRIVER) \
-            and providers.supports_passthrough(config.MOA_STRONG) \
-            and providers.supports_passthrough(config.AGGREGATOR):
-        return await _handle_tools(body, messages, stream, cid, created, model_name)
+    with providers.session_scope(x_opencode_session or f"moa-proxy-{cid}"):
+        if _is_named_design(model_name):
+            return await _handle_named_design(model_name, body, messages, stream, cid, created)
 
-    log.info("route=MOA panel=[%s] judge=%s stream=%s prompt=%r",
-             ",".join(config.PROPOSERS), config.AGGREGATOR, stream, _last_user_preview(messages))
+        # Agentic / tool-calling turns. Routed per config.TOOL_MODE — "driver" keeps
+        # the judge OUT of the tool loop (Fusion-style), using it only to synthesize
+        # final answers.
+        if body.get("tools") and providers.supports_passthrough(config.MOA_DRIVER) \
+                and providers.supports_passthrough(config.MOA_STRONG) \
+                and providers.supports_passthrough(config.AGGREGATOR):
+            return await _handle_tools(body, messages, stream, cid, created, model_name)
 
-    if stream:
-        async def gen():
-            yield _sse_chunk(cid, created, model_name, role="assistant")
-            try:
-                async for delta in moa.run_moa_stream(messages):
-                    yield _sse_chunk(cid, created, model_name, content=delta)
-            except Exception as e:  # noqa: BLE001
-                log.exception("stream error")
-                yield _sse_chunk(cid, created, model_name, content=f"\n\n[MOA error: {e}]")
-            yield _sse_chunk(cid, created, model_name, finish="stop")
-            yield "data: [DONE]\n\n"
+        log.info("route=MOA panel=[%s] judge=%s stream=%s prompt=%r",
+                 ",".join(config.PROPOSERS), config.AGGREGATOR, stream, _last_user_preview(messages))
 
-        return StreamingResponse(gen(), media_type="text/event-stream")
+        if stream:
+            async def gen():
+                with providers.session_scope(x_opencode_session or f"moa-proxy-{cid}"):
+                    yield _sse_chunk(cid, created, model_name, role="assistant")
+                    try:
+                        async for delta in moa.run_moa_stream(messages):
+                            yield _sse_chunk(cid, created, model_name, content=delta)
+                    except Exception as e:  # noqa: BLE001
+                        log.exception("stream error")
+                        yield _sse_chunk(cid, created, model_name, content=f"\n\n[MOA error: {e}]")
+                    yield _sse_chunk(cid, created, model_name, finish="stop")
+                    yield "data: [DONE]\n\n"
 
-    answer = await moa.run_moa(messages)
-    return JSONResponse({
-        "id": cid,
-        "object": "chat.completion",
-        "created": created,
-        "model": model_name,
-        "choices": [{
-            "index": 0,
-            "message": {"role": "assistant", "content": answer},
-            "finish_reason": "stop",
-        }],
-        # Upstream token counts are not summed here; populate if you need billing.
-        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-    })
+            return StreamingResponse(gen(), media_type="text/event-stream")
+
+        answer = await moa.run_moa(messages)
+        return JSONResponse({
+            "id": cid,
+            "object": "chat.completion",
+            "created": created,
+            "model": model_name,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": answer},
+                "finish_reason": "stop",
+            }],
+            # Upstream token counts are not summed here; populate if you need billing.
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        })
 
 
 if __name__ == "__main__":
