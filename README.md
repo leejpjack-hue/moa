@@ -18,13 +18,13 @@ cd moa
 uv venv .venv --python 3.13 && uv pip install --python .venv/bin/python -r requirements.txt pytest
 # Or: python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt pytest
 
-cp .env.example .env
-# Fill in MINIMAX_API_KEY, OPENCODE_API_KEY, and TYPESAFE_API_KEY in .env
+cp .env.example .env && chmod 600 .env
+# Fill in PROXY_API_KEY (required by default), MINIMAX_API_KEY, OPENCODE_API_KEY, and TYPESAFE_API_KEY in .env
 
 # Verify credentials, live OpenCode Go catalog, and token-burn policy
 .venv/bin/python code_bench.py list-models
 
-# Start the OpenAI-compatible proxy on :8000
+# Start the OpenAI-compatible proxy on 127.0.0.1:8000
 .venv/bin/python server.py
 ```
 
@@ -49,12 +49,13 @@ Streaming (`stream=true`) and OpenAI tool calling (`tools=[...]`) are both suppo
 
 `server.py` automatically splits requests into two optimized paths:
 
-1. **Non-tool requests (single-turn / coding & design):** Runs a 1-layer Fusion-style code MoA — fast `minimal` drafts from `[gpt-6-luna, glm-5.3-flash-go, deepseek-v4-pro]` synthesized by `gpt-6-luna` (`medium`) using `CODE_AGGREGATOR_SYSTEM_PROMPT` (`MOA_PROMPT_STYLE=code`).
-2. **Tool-bearing agentic requests (`MOA_TOOL_MODE=m3judge`):** Offloads the heavy multi-turn tool loop to **MiniMax Token Plan** (`minimax-m3-oai`, fallback `minimax-m2.7`), gates each post-tool step with **TypeSafe Jev** (`jev-latest`, approve/reject + rethink loop), caches the task summary once per conversation (`MOA_SUMMARY_CACHE_SIZE=256`), and synthesizes the final response via 3-outcome synthesis.
+1. **Non-tool requests (single-turn / coding & analysis):** Runs a 1-layer Fusion-style MoA — fast `minimal` drafts from `[gpt-6-luna, glm-5.3-flash-go, deepseek-v4-pro]` synthesized by `gpt-6-luna` (`medium`). With `MOA_PROMPT_STYLE=auto` (default), **TypeSafe Jev** classifies each prompt (cached via `_PROMPT_STYLE_CACHE`) as **`code`** (`CODE_AGGREGATOR_SYSTEM_PROMPT`, +25% on LiveCodeBench HARD) or **`essay`** (`AGGREGATOR_SYSTEM_PROMPT`, +13% verified coverage on security/architecture audits).
+2. **Tool-bearing agentic requests (`MOA_TOOL_MODE=m3judge`):** Offloads the heavy multi-turn tool loop to **MiniMax Token Plan** (`minimax-m3-oai`, fallback `minimax-m2.7`), gates each post-tool step with **TypeSafe Jev** (`jev-latest`, approve/reject + rethink loop), caches the task summary once per session (`MOA_SUMMARY_CACHE_SIZE=256`), and synthesizes the final response via Jev-routed 3-outcome synthesis.
 
 ```env
-MOA_PROMPT_STYLE=code                # code | essay | auto
-MOA_SUMMARY_CACHE_SIZE=256           # cache task summary once per conversation (~85% less OC burn)
+MOA_PROMPT_STYLE=auto                # auto (TypeSafe Jev code vs essay) | code | essay
+MOA_PROMPT_STYLE_CACHE_SIZE=256      # LRU cache for Jev prompt classifications
+MOA_SUMMARY_CACHE_SIZE=256           # cache task summary once per session (~85% less OC burn)
 MOA_ENFORCE_OPENCODE_POLICY=1        # block argon, kimi, glm-4 / glm-5.4 on OpenCode Go
 
 # Single-turn MoA
@@ -72,9 +73,21 @@ MOA_PANEL_OTHERS=glm-5.3-flash-go,gpt-6-luna
 ```
 
 ### Key Efficiency & Accuracy Knobs
-- **`MOA_PROMPT_STYLE`** (`code` default, or `essay` / `auto`): `code` uses `CODE_AGGREGATOR_SYSTEM_PROMPT` and `CODE_3OUTCOME_SYSTEM_PROMPT` (clean runnable code without Markdown essays/tables — worth **+25.0% `pass@1`** on LiveCodeBench HARD). Use `auto` to switch automatically based on prompt coding cues, or `essay` for the original long-form Markdown format.
-- **Conversation summary cache (`MOA_SUMMARY_CACHE_SIZE=256`):** `summarize_request()` caches per `(summarizer_model, system + user prompts)`, avoiding repeated summarizer calls across agent tool turns while invalidating automatically on new user follow-ups.
+- **TypeSafe Jev auto prompt router (`MOA_PROMPT_STYLE=auto`):** Uses a cheap non-generative TypeSafe Jev `Choice` call (`JEV_PROMPT_STYLE_QUESTIONS`, cached in LRU `_PROMPT_STYLE_CACHE`, with an analytical-first heuristic fallback if Jev is offline) to pick `CODE_AGGREGATOR_SYSTEM_PROMPT` for coding/algorithm tasks and `AGGREGATOR_SYSTEM_PROMPT` for security audits, code reviews, trade-off tables, and explanations. Override with `code` or `essay` anytime, or run `design:classic-auto`.
+- **Conversation summary cache (`MOA_SUMMARY_CACHE_SIZE=256`):** `summarize_request()` caches per `(session_scope, summarizer_model, system + user prompts)`, avoiding repeated summarizer calls across agent tool turns while isolating sessions and invalidating automatically on new user follow-ups.
 - **Reasoning-effort asymmetry (Fusion-style):** Keep `MOA_PROPOSER_REASONING=minimal` (fast, cheap drafts) and `MOA_AGGREGATOR_REASONING=medium` (focused synthesis). On MiniMax Anthropic extended thinking, `providers.py` reserves at least 4,096 output tokens so hidden reasoning cannot starve code output.
+
+---
+
+## Security Hardening Defaults
+
+`server.py`, `providers.py`, `moa.py`, and `moa_designs.py` ship hardened by default:
+
+- **Fail-closed constant-time auth & loopback bind:** `HOST` defaults to `127.0.0.1` and empty `PROXY_API_KEY` fails closed (HTTP 503) unless `MOA_ALLOW_INSECURE_NO_AUTH=1` is explicitly enabled. Bearer tokens use `hmac.compare_digest()` and startup refuses non-loopback binds without auth.
+- **Request validation, body limits, rate limiting & cancellation:** Rejects payloads > `MOA_MAX_REQUEST_BYTES` (2 MiB, HTTP 413), enforces per-client `MOA_RATE_LIMIT_RPM` (120/min, HTTP 429) + `MOA_MAX_CONCURRENT_REQUESTS` (16) + `MOA_REQUEST_TIMEOUT` (300s), validates strict boolean `stream`, `n == 1`, positive capped `max_tokens`, and allowlists upstream fields (stripping client `thinking`/`reasoning_effort` overrides). Disconnected SSE streams immediately cancel background `_with_heartbeats` tasks.
+- **Gated virtual routes & scoped sessions:** Benchmark routes (`baseline:*`, `design:*`, `agent:*`) and FastAPI `/docs`/`/openapi.json` are disabled by default (`MOA_EXPOSE_BENCH_DESIGNS=0`, `MOA_EXPOSE_API_DOCS=0`). Client `x-opencode-session` headers are regex-validated, HMAC-scoped per authenticated principal, and kept active across all streaming generators.
+- **Prompt-injection isolation & agentic guardrails:** Untrusted candidate drafts and summaries are separated out of `role: "system"` into escaped `<candidate>` / `<advisory_draft>` user-role blocks. Returned tool calls are validated against caller-declared tool names and JSON schemas (`MOA_VALIDATE_TOOL_CALLS=1`), and optional `MOA_JUDGE_FAIL_CLOSED=1` + `MOA_JUDGE_REVIEW_FIRST_TURN=1` enforce fail-closed tool gating.
+- **Safe logging, opaque errors, HTTPS & `0600` cache files:** Prompt previews and raw judge bodies are redacted unless `MOA_LOG_PROMPTS=1`; streaming/500 errors return opaque messages with `request_id`; `providers.validate_provider_urls()` enforces `https://` on remote upstreams (`follow_redirects=False`); `DraftCache` writes bounded LRU files atomically with `0600` permissions.
 
 ---
 
@@ -155,6 +168,8 @@ Evaluates whether MoA **increases or decreases** programming ability with object
 
 | Suite | Winning Design | Pass@1 | Δ vs. Best Single | Key Takeaway |
 |---|---|---:|---:|---|
+| **5-Level Ladder (L1–L4 Algos)** (12) | Option 1 MoA & Gemini 4 Neon | **100.0%** (12/12) | **+8.3%** vs `gpt-6-luna` (11/12), **+25.0%** vs `qwen4-max` (9/12) | Option 1 MoA solved ARC Div 1 `arc196_c` where both single models failed |
+| **Server Security Audit** (20 areas) | Option 1 MoA (`essay`) | **78%** (15.5/20, 0 FP) | **+35%** vs `gpt-6-luna` single (43%, 8.5/20) | MoA nearly doubled verified findings over single model while filtering proposer noise |
 | **LiveCodeBench v6 HARD** (8) | `hard:classic-code-gpt6` | **75.0%** (6/8) | **+12.5%** vs `qwen4-max` (62.5%), **+25.0%** vs `gpt-6-luna` (50.0%) | Solved `abc397_g` (0/5 singles solved); `classic-essay` dropped to **50.0%** (-25%) |
 | **LiveCodeBench v6 Easy+Med** (16) | `exp:jev-escalate` / `gpt-6-luna` / `minimax-m4` | **100.0%** (16/16) | **+18.8%** over `glm-5.3-flash-go` (81.2%) | Cheapest 100% MoA (**43.9K OC tok**, 56.2% escalation) |
 | **Builtin Code** (15) | `jev-select-flash` | **100.0%** (15/15) | **+20.0%** over `glm-5.3-flash-go` (80.0%) | Zero aggregator tokens; Jev picked passing code on 4/4 disagreements |
@@ -190,10 +205,10 @@ Evaluates whether MoA **increases or decreases** programming ability with object
 ```
 
 ### External Benchmark Tools via `server.py` Virtual Routes
-`server.py` advertises `baseline:<model>`, `design:<name>`, and `agent:<name>` on `/v1/models` and `/v1/chat/completions`, letting external tools (EvalPlus, BigCodeBench, Aider Polyglot, Inspect AI, mini-SWE-agent) benchmark any design against a single running proxy:
+When `MOA_EXPOSE_BENCH_DESIGNS=1` is set, `server.py` advertises `baseline:<model>`, `design:<name>`, and `agent:<name>` on `/v1/models` and `/v1/chat/completions`, letting external tools (EvalPlus, BigCodeBench, Aider Polyglot, Inspect AI, mini-SWE-agent) benchmark any design against a single running proxy:
 
 ```bash
-MOA_ENFORCE_OPENCODE_POLICY=1 .venv/bin/python server.py
+MOA_EXPOSE_BENCH_DESIGNS=1 MOA_ENFORCE_OPENCODE_POLICY=1 .venv/bin/python server.py
 ./scripts/run_external_bench.sh evalplus design:jev-select
 ```
 
@@ -213,10 +228,10 @@ For quick LLM-judged comparisons across `questions.jsonl`:
 
 ## Testing & Project Structure
 
-Run the full unit & calibration test suite (102 tests, zero network calls):
+Run the full unit, security & calibration test suite (118 tests, zero network calls):
 
 ```bash
-.venv/bin/pytest -q test_diffgate.py test_code_bench.py
+.venv/bin/pytest -q test_diffgate.py test_code_bench.py test_security_and_jev_router.py
 ```
 
 | Path | Purpose |
@@ -228,10 +243,11 @@ Run the full unit & calibration test suite (102 tests, zero network calls):
 | `moa_designs.py` | Modular single-turn & agentic MoA design registry + disk-backed proposer `DraftCache` |
 | `code_bench.py` | Execution-verified programming benchmark CLI (Track A, Track B, compare, HTML report) |
 | `benchmarks/` | Isolated subprocess evaluators (`sandbox.py`), official dataset loaders (`datasets.py`), 12 multi-file agentic tasks & runner |
-| `scripts/render_html_report.py` | Generates self-contained editorial HTML infographic (`results/report.html`) |
+| `scripts/render_html_report.py` / `render_ladder_html.py` | Generates self-contained editorial HTML infographics (`results/report.html`, `results/ladder_report.html`) |
+| `scripts/run_ladder.py` / `run_security_audit.py` | Reproducible 5-level progressive ladder & server security audit harnesses |
 | `scripts/run_external_bench.sh` | Command generator for EvalPlus, BigCodeBench, Aider, Inspect AI, and mini-SWE-agent |
 | `scripts/run_qwen4_lite_cpu.sh` | Starts local CPU `llama-server` for `qwen4-35b-a3b-lite` |
 | `examples/` | Custom design templates (`custom_designs.json`) and full benchmark matrix (`live_experiment.json`) |
 | `bench.py` / `questions.jsonl` | General-QA LLM-judge combination benchmark |
-| `test_diffgate.py` / `test_code_bench.py` | Automated test suite (102 tests) |
+| `test_diffgate.py` / `test_code_bench.py` / `test_security_and_jev_router.py` | Automated test suite (118 tests) |
 | `.env.example` | Environment template (copy to `.env`; `.env`, `.bench_cache/`, and `results/` are gitignored) |

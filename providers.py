@@ -12,14 +12,25 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import hashlib
+import hmac
+import logging
 import os
+import re
+import secrets
 import time
+import urllib.parse
 import uuid
 from typing import AsyncIterator, Dict, Iterator, List, Optional, Tuple
 
 import httpx
 from dotenv import load_dotenv
 from openai import AsyncOpenAI, BadRequestError
+
+log = logging.getLogger("providers")
+_PROCESS_SESSION_SECRET = secrets.token_bytes(32)
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 # Transient connection failures worth retrying (stale keep-alive, drops, etc.).
 _RETRY_EXC = (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError,
@@ -34,8 +45,8 @@ _TEMP_FIXED_ONE_PREFIXES = ("kimi-k3", "gpt-5.6-luna", "gpt-6-luna")
 # GLM 5.3 and GLM 5.3 Flash on OpenCode Go are explicitly allowed.
 OPENCODE_BLOCKED_PATTERNS = ("argon", "kimi", "glm-4", "glm4", "glm-5.4", "glm5.4")
 
-_POLICY_ENFORCED_VAR: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "moa_enforce_opencode_policy", default=False
+_POLICY_ENFORCED_VAR: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar(
+    "moa_enforce_opencode_policy", default=None
 )
 _USAGE_LEDGER_VAR: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
     "moa_usage_ledger", default=None
@@ -171,9 +182,32 @@ def assert_model_allowed(model_key: str) -> None:
 
 
 def _policy_is_enforced() -> bool:
-    if _POLICY_ENFORCED_VAR.get():
-        return True
-    return os.getenv("MOA_ENFORCE_OPENCODE_POLICY", "").strip().lower() in ("1", "true", "yes")
+    scoped = _POLICY_ENFORCED_VAR.get()
+    if scoped is not None:
+        return bool(scoped)
+    raw = os.getenv("MOA_ENFORCE_OPENCODE_POLICY")
+    if raw is None or not raw.strip():
+        return True  # enforced by default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def validate_provider_urls() -> None:
+    """Ensure all non-loopback upstream provider base URLs use HTTPS."""
+    urls = {name: p.get("base_url", "") for name, p in PROVIDERS.items()}
+    urls["typesafe"] = os.getenv("TYPESAFE_BASE_URL", "https://api.typesafe.ai").rstrip("/")
+    for name, url in urls.items():
+        if not url:
+            continue
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme == "https":
+            continue
+        if parsed.scheme == "http" and host in _LOOPBACK_HOSTS:
+            continue
+        raise ValueError(
+            f"Insecure upstream base URL for provider {name!r}: {url!r} "
+            f"(non-loopback providers must use https://)"
+        )
 
 
 def _check_policy(model_key: str) -> None:
@@ -206,6 +240,38 @@ def _new_usage_ledger() -> dict:
             "latency_s": 0.0,
         },
     }
+
+
+def current_session_id() -> Optional[str]:
+    """Return the active OpenCode session ID bound to the current task context."""
+    return _SESSION_ID_VAR.get()
+
+
+def sanitize_and_scope_session(
+    raw_session: Optional[str],
+    principal_tag: str = "default",
+    secret: str = "",
+) -> str:
+    """Validate an optional client-supplied session ID and HMAC-scope it to the caller.
+
+    Prevents header abuse and cross-tenant prompt-cache/session collisions on OpenCode Go.
+    Raises ValueError if `raw_session` contains invalid characters or exceeds 128 chars.
+    """
+    if raw_session is None or not raw_session.strip():
+        raw_clean = f"req-{uuid.uuid4().hex}"
+    else:
+        raw_clean = raw_session.strip()
+        if not _SESSION_ID_RE.match(raw_clean):
+            raise ValueError(
+                "Invalid x-opencode-session header (must match ^[A-Za-z0-9._-]{1,128}$)"
+            )
+    key_bytes = secret.encode("utf-8") if secret else _PROCESS_SESSION_SECRET
+    digest = hmac.new(
+        key_bytes,
+        f"{principal_tag}:{raw_clean}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    return f"moa-{digest}"
 
 
 @contextlib.contextmanager
@@ -342,9 +408,12 @@ _http: Optional[httpx.AsyncClient] = None
 def _openai_client(provider: str) -> AsyncOpenAI:
     if provider not in _openai_clients:
         p = PROVIDERS[provider]
+        token = (p.get("token") or "").strip()
+        if not token and provider != "local":
+            raise RuntimeError(f"API key is not configured for provider {provider!r}")
         _openai_clients[provider] = AsyncOpenAI(
             base_url=p["base_url"],
-            api_key=p["token"] or "sk-noauth",
+            api_key=token or "local",
             timeout=TIMEOUT,
             max_retries=2,
         )
@@ -354,8 +423,26 @@ def _openai_client(provider: str) -> AsyncOpenAI:
 def _http_client() -> httpx.AsyncClient:
     global _http
     if _http is None:
-        _http = httpx.AsyncClient(timeout=TIMEOUT)
+        _http = httpx.AsyncClient(
+            timeout=TIMEOUT,
+            follow_redirects=False,
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+        )
     return _http
+
+
+async def close_clients() -> None:
+    """Close shared httpx and AsyncOpenAI clients cleanly on server shutdown."""
+    global _http
+    if _http is not None:
+        await _http.aclose()
+        _http = None
+    for client in list(_openai_clients.values()):
+        try:
+            await client.close()
+        except Exception:  # noqa: BLE001
+            pass
+    _openai_clients.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -434,11 +521,13 @@ async def _anthropic_complete(provider: str, model_id: str, messages: List[dict]
         payload["temperature"] = temperature
     if system:
         payload["system"] = system
+    token = (p.get("token") or "").strip()
+    if not token:
+        raise RuntimeError(f"API key is not configured for provider {provider!r}")
     headers = {
         "content-type": "application/json",
         "anthropic-version": "2023-06-01",
-        "x-api-key": p["token"],                       # Anthropic-style auth
-        "authorization": f"Bearer {p['token']}",       # MiniMax also accepts bearer; ignored if unused
+        "x-api-key": token,  # single Anthropic-standard auth header
     }
     t0 = time.perf_counter()
     r = await _http_client().post(f"{p['base_url']}/v1/messages", json=payload, headers=headers)
@@ -618,8 +707,13 @@ async def forward_chat_json(model_key: str, body: dict, timeout: Optional[float]
                     r = await _http_client().post(url, json=payload, headers=headers,
                                                   timeout=timeout if timeout else httpx.USE_CLIENT_DEFAULT)
             if r.is_error:
+                log.warning("upstream error status=%d provider=%s model=%s body=%r",
+                            r.status_code, provider, model_id, r.text[:400])
                 raise httpx.HTTPStatusError(
-                    f"{r.status_code} from {model_id}: {r.text[:1000]}", request=r.request, response=r)
+                    f"Upstream provider returned HTTP {r.status_code}",
+                    request=r.request,
+                    response=r,
+                )
             data = r.json()
             pt, ct, tt = _extract_openai_usage(data.get("usage"))
             record_llm_usage(model_key, provider, pt, ct, tt, time.perf_counter() - t0)
@@ -649,8 +743,13 @@ async def forward_chat_stream(model_key: str, body: dict,
             async with _http_client().stream("POST", url, json=payload, headers=headers) as r:
                 if r.is_error:
                     await r.aread()
+                    log.warning("upstream stream error status=%d provider=%s model=%s body=%r",
+                                r.status_code, provider, model_id, r.text[:400])
                     raise httpx.HTTPStatusError(
-                        f"{r.status_code} from {model_id}: {r.text[:1000]}", request=r.request, response=r)
+                        f"Upstream provider returned HTTP {r.status_code}",
+                        request=r.request,
+                        response=r,
+                    )
                 async for chunk in r.aiter_bytes():
                     yielded = True
                     yield chunk
