@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+import hashlib
 import json
 import logging
 from typing import AsyncIterator, List, Optional, Tuple
@@ -11,13 +13,38 @@ import providers
 
 log = logging.getLogger("moa")
 
+# Bounded LRU cache for conversation task summaries:
+# keyed by (summarizer_model, system+user prompts), so multi-turn agent tool loops
+# summarize the user's goal ONCE instead of on every post-tool turn.
+_SUMMARY_CACHE: "OrderedDict[str, str]" = OrderedDict()
+
+
+def clear_summary_cache() -> None:
+    """Clear the in-memory conversation summary cache."""
+    _SUMMARY_CACHE.clear()
+
+
+def _summary_cache_key(messages: List[dict], model_key: str) -> str:
+    parts = []
+    for m in messages:
+        role = m.get("role")
+        if role not in ("system", "user"):
+            continue
+        content = _message_text(m.get("content"))
+        if role == "user" and content.startswith("[Reviewer feedback]"):
+            continue
+        parts.append((role, content))
+    blob = json.dumps({"model": model_key, "parts": parts}, ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+
 
 def build_aggregation_messages(messages: List[dict], proposals: List[str]) -> List[dict]:
     """Combine the original conversation with candidate responses into the
     message list given to the aggregator (or to the next proposer layer).
     Shared with `bench.py`."""
     refs = "\n\n".join(f"[Candidate {i + 1}]\n{c}" for i, c in enumerate(proposals))
-    agg_block = f"{config.AGGREGATOR_SYSTEM_PROMPT}\n\n{refs}"
+    agg_prompt = config.aggregator_system_prompt(messages)
+    agg_block = f"{agg_prompt}\n\n{refs}"
 
     system_parts = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
     rest = [m for m in messages if m.get("role") != "system"]
@@ -169,14 +196,26 @@ def _calls_desc(tool_calls: list) -> str:
     )
 
 
-async def summarize_request(messages: List[dict]) -> str:
-    """≤100-word summary of the task, used as compact judge input."""
+async def summarize_request(messages: List[dict], *, model_key: Optional[str] = None) -> str:
+    """≤100-word summary of the task, cached once per conversation user goal."""
+    target_model = model_key or config.MOA_SUMMARIZER
+    cap = max(0, int(getattr(config, "SUMMARY_CACHE_SIZE", 256)))
+    cache_key = _summary_cache_key(messages, target_model) if cap > 0 else ""
+    if cache_key and cache_key in _SUMMARY_CACHE:
+        _SUMMARY_CACHE.move_to_end(cache_key)
+        return _SUMMARY_CACHE[cache_key]
     try:
         msgs = [{"role": "system", "content": config.SUMMARY_SYSTEM}, *_sanitize_for_panel(messages)]
-        return (await providers.complete(config.MOA_SUMMARIZER, msgs, 0.3, 400, "minimal")).strip()
+        summary = (await providers.complete(target_model, msgs, 0.3, 400, "minimal")).strip()
     except Exception as e:  # noqa: BLE001
-        log.warning("summary failed: %s", e)
+        log.warning("summary failed (%s): %s", target_model, e)
         return ""
+    if cache_key and summary:
+        _SUMMARY_CACHE[cache_key] = summary
+        _SUMMARY_CACHE.move_to_end(cache_key)
+        while len(_SUMMARY_CACHE) > cap:
+            _SUMMARY_CACHE.popitem(last=False)
+    return summary
 
 
 def _clip(text: str, n: int) -> str:
@@ -260,7 +299,8 @@ def build_3outcome_messages(summary: str, m3_answer: str, others: List[str]) -> 
     blocks = [f"[Candidate A — strongest model]\n{m3_answer}"]
     for i, o in enumerate(others):
         blocks.append(f"[Candidate {chr(66 + i)}]\n{o}")
-    sys = (f"{config.SYNTH_3OUTCOME_SYSTEM}\n\nTask summary:\n{summary or '(none)'}\n\n"
+    synth_prompt = config.synth_3outcome_system_prompt()
+    sys = (f"{synth_prompt}\n\nTask summary:\n{summary or '(none)'}\n\n"
            + "\n\n".join(blocks))
     return [{"role": "system", "content": sys},
             {"role": "user", "content": "Produce the final answer for the task."}]

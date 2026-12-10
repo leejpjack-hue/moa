@@ -10,8 +10,12 @@ Edit `.env`, never this file, to fix a key / URL / model id.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import os
-from typing import AsyncIterator, Dict, List, Optional, Tuple
+import time
+import uuid
+from typing import AsyncIterator, Dict, Iterator, List, Optional, Tuple
 
 import httpx
 from dotenv import load_dotenv
@@ -24,7 +28,21 @@ _RETRY_EXC = (httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadError,
 # OpenCode Go (and some other gateways) reject any temperature except 1 for
 # these reasoning models. Sending 0.3 / 0.7 surfaces:
 #   invalid_request_error invalid temperature: only 1 is allowed for this model
-_TEMP_FIXED_ONE_PREFIXES = ("kimi-k3", "gpt-5.6-luna")
+_TEMP_FIXED_ONE_PREFIXES = ("kimi-k3", "gpt-5.6-luna", "gpt-6-luna")
+
+# Models disallowed on OpenCode Go in coding benchmarks (burn quota too fast).
+# GLM 5.3 and GLM 5.3 Flash on OpenCode Go are explicitly allowed.
+OPENCODE_BLOCKED_PATTERNS = ("argon", "kimi", "glm-4", "glm4", "glm-5.4", "glm5.4")
+
+_POLICY_ENFORCED_VAR: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "moa_enforce_opencode_policy", default=False
+)
+_USAGE_LEDGER_VAR: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "moa_usage_ledger", default=None
+)
+_SESSION_ID_VAR: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "moa_opencode_session", default=None
+)
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
@@ -80,18 +98,30 @@ MODELS: Dict[str, Tuple[str, str]] = {
     "minimax-m2.7":      ("minimax-oai", os.getenv("MINIMAX_M27_MODEL", "MiniMax-M2.7")),
     "minimax-m3.1-flash": ("minimax", os.getenv("MINIMAX_M31_FLASH_MODEL", "MiniMax-M3.1-flash")),
     "minimax-m3.1-flash-oai": ("minimax-oai", os.getenv("MINIMAX_M31_FLASH_OAI_MODEL", "MiniMax-M3.1-flash")),
+    "minimax-m4":        ("minimax",  os.getenv("MINIMAX_M4_MODEL",     "MiniMax-M4")),
+    "minimax-m4-oai":    ("minimax-oai", os.getenv("MINIMAX_M4_OAI_MODEL", "MiniMax-M4")),
     "glm-5.2":           ("zai",      os.getenv("GLM_MODEL",            "glm-5.2")),
     "glm-5.3":           ("zai",      os.getenv("GLM_53_MODEL",         "glm-5.3")),
     "glm-5.3-flash":     ("zai",      os.getenv("GLM_53_FLASH_MODEL",   "glm-5.3-flash")),
+    # GLM 5.3 / 5.3 Flash routed via OpenCode Go (explicitly allowed in coding benchmarks).
+    "glm-5.3-go":        ("opencode", os.getenv("OPENCODE_GLM_53_MODEL", "glm-5.3")),
+    "glm-5.3-flash-go":  ("opencode", os.getenv("OPENCODE_GLM_53_FLASH_MODEL", "glm-5.3-flash")),
     "deepseek-v4-pro":   ("opencode", os.getenv("DEEPSEEK_PRO_MODEL",   "deepseek-v4-pro")),
     "deepseek-v4-flash": ("opencode", os.getenv("DEEPSEEK_FLASH_MODEL", "deepseek-v4-flash")),
     "deepseek-v4.1-flash": ("opencode", os.getenv("DEEPSEEK_V41_FLASH_MODEL", "deepseek-v4.1-flash")),
     "mimo-v2.5":         ("opencode", os.getenv("MIMO_MODEL",           "mimo-v2.5")),
     "gpt-5.6-luna":      ("opencode", os.getenv("GPT_LUNA_MODEL",       "gpt-5.6-luna")),
+    "gpt-6-luna":        ("opencode", os.getenv("GPT_6_LUNA_MODEL",     "gpt-6-luna")),
     "mimo-v2.5-pro":     ("opencode", os.getenv("MIMO_PRO_MODEL",       "mimo-v2.5-pro")),
+    "mimo-v2.6-flash":   ("opencode", os.getenv("MIMO_26_FLASH_MODEL",  "mimo-v2.6-flash")),
+    "mimo-v2.6-pro":     ("opencode", os.getenv("MIMO_26_PRO_MODEL",    "mimo-v2.6-pro")),
     "kimi-k2.7-code":    ("opencode", os.getenv("KIMI_CODE_MODEL",      "kimi-k2.7-code")),
     "kimi-k3":           ("opencode", os.getenv("KIMI_K3_MODEL",        "kimi-k3")),
     "qwen3.7-plus":      ("opencode", os.getenv("QWEN_MODEL",           "qwen3.7-plus")),
+    "qwen3.8-flash":     ("opencode", os.getenv("QWEN_38_FLASH_MODEL",  "qwen3.8-flash")),
+    "qwen3.8-max":       ("opencode", os.getenv("QWEN_38_MAX_MODEL",    "qwen3.8-max")),
+    "qwen4-max":         ("opencode", os.getenv("QWEN4_MAX_MODEL",      "qwen4-max")),
+    "claude-haiku-5.5":  ("opencode", os.getenv("CLAUDE_HAIKU_55_MODEL", "claude-haiku-5-5")),
     "gemini-4-argon":    ("opencode", os.getenv("GEMINI_4_ARGON_MODEL", "gemini-4-argon")),
     # Local Qwen4 Lite via llama-server (--alias Qwen4-35B-A3B-Lite). Use as MOA_DRIVER.
     "qwen4-35b-a3b-lite": ("local", os.getenv("QWEN4_LITE_MODEL", "Qwen4-35B-A3B-Lite")),
@@ -104,6 +134,175 @@ def provider_of(model_key: str) -> str:
 
 def _upstream_id(model_key: str) -> str:
     return MODELS[model_key][1] if model_key in MODELS else model_key
+
+
+# ---------------------------------------------------------------------------
+# OpenCode Go token-burn policy guard & per-scope usage telemetry
+# ---------------------------------------------------------------------------
+def is_opencode_blocked(model_key: str, upstream_id: Optional[str] = None) -> Optional[str]:
+    """Return a non-empty reason if `model_key` violates the OpenCode Go blocklist.
+
+    Blocked on OpenCode Go: Argon, Kimi, GLM-4 / GLM-5.4 (burn quota too fast).
+    Allowed on OpenCode Go: GLM-5.3, GLM-5.3-Flash, DeepSeek, Qwen, MiMo, GPT-Luna, etc.
+    """
+    if model_key in MODELS:
+        prov, uid = MODELS[model_key]
+        if prov != "opencode":
+            return None
+        ident = f"{model_key} {upstream_id or uid}".lower()
+    else:
+        ident = f"{model_key} {upstream_id or ''}".lower()
+
+    for pat in OPENCODE_BLOCKED_PATTERNS:
+        if pat in ident:
+            return (
+                f"Model {model_key!r} (matches {pat!r}) is blocked on OpenCode Go "
+                f"by the token-burn policy (disallowed: argon, kimi, glm-4 / glm-5.4; "
+                f"glm-5.3 and glm-5.3-flash are allowed)."
+            )
+    return None
+
+
+def assert_model_allowed(model_key: str) -> None:
+    """Raise PermissionError if `model_key` is blocked on OpenCode Go."""
+    reason = is_opencode_blocked(model_key)
+    if reason:
+        raise PermissionError(reason)
+
+
+def _policy_is_enforced() -> bool:
+    if _POLICY_ENFORCED_VAR.get():
+        return True
+    return os.getenv("MOA_ENFORCE_OPENCODE_POLICY", "").strip().lower() in ("1", "true", "yes")
+
+
+def _check_policy(model_key: str) -> None:
+    if _policy_is_enforced():
+        assert_model_allowed(model_key)
+
+
+@contextlib.contextmanager
+def policy_enforced_scope(enabled: bool = True) -> Iterator[None]:
+    """Temporarily enforce the OpenCode Go blocklist inside this async/sync scope."""
+    token = _POLICY_ENFORCED_VAR.set(enabled)
+    try:
+        yield
+    finally:
+        _POLICY_ENFORCED_VAR.reset(token)
+
+
+def _new_usage_ledger() -> dict:
+    return {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "calls": 0,
+        "latency_s": 0.0,
+        "by_provider": {},
+        "by_model": {},
+        "jev": {
+            "calls": 0,
+            "est_input_tokens": 0,
+            "latency_s": 0.0,
+        },
+    }
+
+
+@contextlib.contextmanager
+def session_scope(session_id: Optional[str] = None) -> Iterator[str]:
+    """Bind a stable per-conversation `x-opencode-session` header for prompt caching."""
+    sid = session_id or f"moa-{uuid.uuid4().hex}"
+    token = _SESSION_ID_VAR.set(sid)
+    try:
+        yield sid
+    finally:
+        _SESSION_ID_VAR.reset(token)
+
+
+def _opencode_headers(provider: str) -> Dict[str, str]:
+    """Required per-conversation routing header for OpenCode Go."""
+    if provider != "opencode":
+        return {}
+    sid = _SESSION_ID_VAR.get() or f"moa-{uuid.uuid4().hex}"
+    return {"x-opencode-session": sid}
+
+
+@contextlib.contextmanager
+def usage_scope() -> Iterator[dict]:
+    """Collect upstream LLM + Jev token/call telemetry within a logical task or request."""
+    ledger = _new_usage_ledger()
+    token = _USAGE_LEDGER_VAR.set(ledger)
+    try:
+        yield ledger
+    finally:
+        _USAGE_LEDGER_VAR.reset(token)
+
+
+def record_llm_usage(
+    model_key: str,
+    provider: str,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    total_tokens: int = 0,
+    latency_s: float = 0.0,
+) -> None:
+    ledger = _USAGE_LEDGER_VAR.get()
+    if ledger is None:
+        return
+    p = max(0, int(prompt_tokens or 0))
+    c = max(0, int(completion_tokens or 0))
+    t = max(0, int(total_tokens or (p + c)))
+    if t == 0 and (p or c):
+        t = p + c
+    ledger["prompt_tokens"] += p
+    ledger["completion_tokens"] += c
+    ledger["total_tokens"] += t
+    ledger["calls"] += 1
+    ledger["latency_s"] = round(ledger["latency_s"] + max(0.0, float(latency_s)), 4)
+
+    for bucket_name, key in (("by_provider", provider), ("by_model", model_key)):
+        b = ledger[bucket_name].setdefault(
+            key,
+            {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "calls": 0, "latency_s": 0.0},
+        )
+        b["prompt_tokens"] += p
+        b["completion_tokens"] += c
+        b["total_tokens"] += t
+        b["calls"] += 1
+        b["latency_s"] = round(b["latency_s"] + max(0.0, float(latency_s)), 4)
+
+
+def record_jev_usage(input_chars: int = 0, latency_s: float = 0.0) -> None:
+    ledger = _USAGE_LEDGER_VAR.get()
+    if ledger is None:
+        return
+    est_tokens = max(1, int(input_chars // 4)) if input_chars else 0
+    j = ledger["jev"]
+    j["calls"] += 1
+    j["est_input_tokens"] += est_tokens
+    j["latency_s"] = round(j["latency_s"] + max(0.0, float(latency_s)), 4)
+    b = ledger["by_provider"].setdefault(
+        "typesafe",
+        {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "calls": 0, "latency_s": 0.0},
+    )
+    b["prompt_tokens"] += est_tokens
+    b["total_tokens"] += est_tokens
+    b["calls"] += 1
+    b["latency_s"] = round(b["latency_s"] + max(0.0, float(latency_s)), 4)
+
+
+def _extract_openai_usage(usage_obj) -> Tuple[int, int, int]:
+    if not usage_obj:
+        return 0, 0, 0
+    if isinstance(usage_obj, dict):
+        p = int(usage_obj.get("prompt_tokens") or usage_obj.get("input_tokens") or 0)
+        c = int(usage_obj.get("completion_tokens") or usage_obj.get("output_tokens") or 0)
+        t = int(usage_obj.get("total_tokens") or (p + c))
+        return p, c, t
+    p = int(getattr(usage_obj, "prompt_tokens", 0) or 0)
+    c = int(getattr(usage_obj, "completion_tokens", 0) or 0)
+    t = int(getattr(usage_obj, "total_tokens", 0) or (p + c))
+    return p, c, t
 
 
 def _temperature_locked_to_one(model_key: str) -> bool:
@@ -210,7 +409,8 @@ def _split_system(messages: List[dict]) -> Tuple[str, List[dict]]:
 
 async def _anthropic_complete(provider: str, model_id: str, messages: List[dict],
                               temperature: float, max_tokens: int,
-                              reasoning: Optional[str] = None) -> str:
+                              reasoning: Optional[str] = None,
+                              *, model_key: Optional[str] = None) -> str:
     p = PROVIDERS[provider]
     system, conv = _split_system(messages)
     payload: dict = {
@@ -221,13 +421,15 @@ async def _anthropic_complete(provider: str, model_id: str, messages: List[dict]
     level = (reasoning or "").lower()
     if level in _THINK_ON and max_tokens > 1280:
         # Anthropic extended thinking requires temperature to be left at default.
+        # Reserve generous room for actual answer/code tokens so thinking cannot starve output.
+        reserve = 4096 if max_tokens >= 8192 else 1024
         if level == "max":
-            budget = min(max_tokens - 256, 16384)
+            budget = min(max_tokens - reserve, 12288)
         elif level == "high":
-            budget = min(max_tokens - 256, 8192)
+            budget = min(max_tokens - reserve, 6144)
         else:
-            budget = min(max_tokens - 256, 4096)
-        payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            budget = min(max_tokens - reserve, 3072)
+        payload["thinking"] = {"type": "enabled", "budget_tokens": max(1024, budget)}
     else:
         payload["temperature"] = temperature
     if system:
@@ -238,9 +440,17 @@ async def _anthropic_complete(provider: str, model_id: str, messages: List[dict]
         "x-api-key": p["token"],                       # Anthropic-style auth
         "authorization": f"Bearer {p['token']}",       # MiniMax also accepts bearer; ignored if unused
     }
+    t0 = time.perf_counter()
     r = await _http_client().post(f"{p['base_url']}/v1/messages", json=payload, headers=headers)
     r.raise_for_status()
     data = r.json()
+    u = data.get("usage") or {}
+    in_tok = int(u.get("input_tokens") or 0)
+    out_tok = int(u.get("output_tokens") or 0)
+    record_llm_usage(
+        model_key or model_id, provider, in_tok, out_tok, in_tok + out_tok,
+        time.perf_counter() - t0,
+    )
     return "".join(
         b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"
     ).strip()
@@ -266,6 +476,7 @@ async def jev_systemone(state, questions: dict, model: Optional[str] = None) -> 
     client = _http_client()
     delay = 0.4
     last_exc: Optional[Exception] = None
+    t0 = time.perf_counter()
     for attempt in range(3):
         try:
             r = await client.post(
@@ -288,6 +499,9 @@ async def jev_systemone(state, questions: dict, model: Optional[str] = None) -> 
             delay *= 2
             continue
         r.raise_for_status()
+        import json as _json
+        input_chars = len(_json.dumps(payload, ensure_ascii=False))
+        record_jev_usage(input_chars=input_chars, latency_s=time.perf_counter() - t0)
         return r.json()
     raise last_exc or RuntimeError("Jev request failed")
 
@@ -299,13 +513,20 @@ async def complete(model_key: str, messages: List[dict], temperature: float,
                    max_tokens: int, reasoning: Optional[str] = None) -> str:
     """One non-streaming completion, regardless of the upstream protocol.
     `reasoning` sets thinking effort (see _openai_reasoning_extra)."""
+    _check_policy(model_key)
     provider, model_id = MODELS[model_key]
     temperature = _coerce_temperature(model_key, temperature)
     if PROVIDERS[provider]["protocol"] == "anthropic":
-        return await _anthropic_complete(provider, model_id, messages, temperature, max_tokens, reasoning)
+        return await _anthropic_complete(
+            provider, model_id, messages, temperature, max_tokens, reasoning, model_key=model_key,
+        )
     client = _openai_client(provider)
     extra = _openai_reasoning_extra(reasoning)
+    extra_headers = _opencode_headers(provider)
     kwargs = dict(model=model_id, messages=messages, temperature=temperature, max_tokens=max_tokens)
+    if extra_headers:
+        kwargs["extra_headers"] = extra_headers
+    t0 = time.perf_counter()
     try:
         resp = await client.chat.completions.create(
             **kwargs, **({"extra_body": extra} if extra else {}),
@@ -321,21 +542,29 @@ async def complete(model_key: str, messages: List[dict], temperature: float,
             resp = await client.chat.completions.create(**kwargs)
         else:
             raise
+    pt, ct, tt = _extract_openai_usage(getattr(resp, "usage", None))
+    record_llm_usage(model_key, provider, pt, ct, tt, time.perf_counter() - t0)
     return (resp.choices[0].message.content or "").strip()
 
 
 async def stream(model_key: str, messages: List[dict], temperature: float,
                  max_tokens: int, reasoning: Optional[str] = None) -> AsyncIterator[str]:
     """Stream content deltas. Anthropic upstreams fall back to one full chunk."""
+    _check_policy(model_key)
     provider, model_id = MODELS[model_key]
     temperature = _coerce_temperature(model_key, temperature)
     if PROVIDERS[provider]["protocol"] == "anthropic":
-        yield await _anthropic_complete(provider, model_id, messages, temperature, max_tokens, reasoning)
+        yield await _anthropic_complete(
+            provider, model_id, messages, temperature, max_tokens, reasoning, model_key=model_key,
+        )
         return
     client = _openai_client(provider)
     extra = _openai_reasoning_extra(reasoning)
+    extra_headers = _opencode_headers(provider)
     kwargs = dict(model=model_id, messages=messages, temperature=temperature,
                   max_tokens=max_tokens, stream=True)
+    if extra_headers:
+        kwargs["extra_headers"] = extra_headers
     try:
         s = await client.chat.completions.create(
             **kwargs, **({"extra_body": extra} if extra else {}),
@@ -368,22 +597,33 @@ async def forward_chat_json(model_key: str, body: dict, timeout: Optional[float]
     (including structured tool_calls). Used for agentic/tool turns.
     `timeout` overrides the per-request read timeout (e.g. fail fast to a fallback).
     `reasoning` sets thinking / reasoning_effort when the body did not already."""
+    _check_policy(model_key)
     provider, model_id = MODELS[model_key]
     p = PROVIDERS[provider]
     payload = _apply_locked_temperature(model_key, {**body, "model": model_id, "stream": False})
     payload = _merge_reasoning(payload, reasoning)
     payload.pop("stream_options", None)  # only valid with stream=true; we force stream off here
-    headers = {"Authorization": f"Bearer {p['token']}", "Content-Type": "application/json"}
+    headers = {"Authorization": f"Bearer {p['token']}", "Content-Type": "application/json", **_opencode_headers(provider)}
     url = f"{p['base_url']}/chat/completions"
     last_exc = None
+    t0 = time.perf_counter()
     for attempt in range(3):
         try:
             r = await _http_client().post(url, json=payload, headers=headers,
                                           timeout=timeout if timeout else httpx.USE_CLIENT_DEFAULT)
+            if r.status_code == 400 and ("thinking" in payload or "reasoning_effort" in payload):
+                low = r.text.lower()
+                if "thinking" in low or "reasoning_effort" in low or "provider_options" in low:
+                    payload = {k: v for k, v in payload.items() if k not in ("thinking", "reasoning_effort")}
+                    r = await _http_client().post(url, json=payload, headers=headers,
+                                                  timeout=timeout if timeout else httpx.USE_CLIENT_DEFAULT)
             if r.is_error:
                 raise httpx.HTTPStatusError(
                     f"{r.status_code} from {model_id}: {r.text[:1000]}", request=r.request, response=r)
-            return r.json()
+            data = r.json()
+            pt, ct, tt = _extract_openai_usage(data.get("usage"))
+            record_llm_usage(model_key, provider, pt, ct, tt, time.perf_counter() - t0)
+            return data
         except _RETRY_EXC as e:  # reconnect on transient drops
             last_exc = e
             await asyncio.sleep(0.6 * (attempt + 1))
@@ -395,11 +635,12 @@ async def forward_chat_stream(model_key: str, body: dict,
     """Transparent streaming pass-through — relays the upstream SSE bytes as-is so
     tool_call deltas reach the client intact.
     `reasoning` sets thinking / reasoning_effort when the body did not already."""
+    _check_policy(model_key)
     provider, model_id = MODELS[model_key]
     p = PROVIDERS[provider]
     payload = _apply_locked_temperature(model_key, {**body, "model": model_id, "stream": True})
     payload = _merge_reasoning(payload, reasoning)
-    headers = {"Authorization": f"Bearer {p['token']}", "Content-Type": "application/json"}
+    headers = {"Authorization": f"Bearer {p['token']}", "Content-Type": "application/json", **_opencode_headers(provider)}
     url = f"{p['base_url']}/chat/completions"
     last_exc = None
     for attempt in range(3):

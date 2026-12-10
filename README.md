@@ -185,13 +185,21 @@ the `local` OpenAI provider.
 
 ## Proxy — serve the winning combination
 
-Set the panel + judge in `.env` (current default = your Fusion-style recipe):
+Set the panel + judge in `.env` (current default = benchmark-winning Option 1):
 
 ```
-MOA_PROPOSERS=minimax-m3,mimo-v2.5,deepseek-v4-flash
-MOA_AGGREGATOR=deepseek-v4-pro
-MOA_PROPOSER_REASONING=minimal     # panel thinks off
-MOA_AGGREGATOR_REASONING=high      # judge thinks hard
+MOA_PROMPT_STYLE=code
+MOA_SUMMARY_CACHE_SIZE=256
+MOA_ENFORCE_OPENCODE_POLICY=1
+MOA_PROPOSERS=gpt-6-luna,glm-5.3-flash-go,deepseek-v4-pro
+MOA_AGGREGATOR=gpt-6-luna
+MOA_PROPOSER_REASONING=minimal
+MOA_AGGREGATOR_REASONING=medium
+MOA_TOOL_MODE=m3judge
+MOA_STRONG=minimax-m3-oai
+MOA_M3_FALLBACK=minimax-m2.7
+MOA_SUMMARIZER=deepseek-v4.1-flash
+MOA_PANEL_OTHERS=glm-5.3-flash-go,gpt-6-luna
 ```
 
 Run it:
@@ -233,3 +241,57 @@ Streaming is supported (proposers run first, then the aggregator answer streams)
 | `config.py` | Proxy recipe + settings |
 | `.env` | Credentials + recipe (already filled in) |
 | `smoke_test.py` | Proxy client check |
+| `moa_designs.py` | Modular single-turn & agentic MoA design registry + proposer draft cache |
+| `code_bench.py` | Execution-verified programming benchmark CLI (Track A & Track B + leaderboards) |
+| `benchmarks/` | Isolated subprocess evaluators, official dataset loaders, and 12 multi-file agentic tasks |
+| `examples/custom_designs.json` | Template for defining custom MoA topologies & model lineups |
+| `scripts/run_external_bench.sh` | Commands to run EvalPlus, BigCodeBench, Aider, Inspect AI, or mini-SWE-agent against `server.py` |
+
+## Programming ability benchmark (`code_bench.py`)
+
+Measures objectively (unit-test verified `pass@1`, **Δ vs best single baseline**, **fixed/broke** problem counts, and per-provider token burn) whether different MoA designs **increase or decrease** programming ability — with **zero Docker dependency**.
+
+### Token-burn policy (enforced automatically in `code_bench.py`)
+- **MiniMax Token Plan:** `minimax-m3`, `minimax-m3-oai`, `minimax-m3.1-flash`, `minimax-m3.1-flash-oai`, `minimax-m2.7`
+- **OpenCode Go (`https://opencode.ai/zen/go/v1`):**
+  - **Allowed:** `glm-5.3-go` (`glm-5.3`), `glm-5.3-flash-go` (`glm-5.3-flash`), `deepseek-v4-pro`, `deepseek-v4-flash`, `deepseek-v4.1-flash`, `gpt-5.6-luna`, `qwen3.7-plus`, `mimo-v2.5`, etc.
+  - **Blocked (high token burn):** `argon` (`gemini-4-argon`), `kimi` (`kimi-*`), and `glm-4` / `glm-5.4`
+- **TypeSafe Jev (`jev-latest`):** used for cheap typed selection (`jev-select`), adaptive escalation (`jev-escalate`), tool-call gating (`agent:m3judge`), and hybrid difficulty gating (`agent:diffgate-jev`).
+
+### Commands
+
+```bash
+# 1. Inspect allowed/blocked models + live OpenCode Go catalog
+.venv/bin/python code_bench.py list-models
+.venv/bin/python code_bench.py list-designs
+
+# 2. Dry-run experiment plan (no API calls; validates policy)
+.venv/bin/python code_bench.py plan --suite livecodebench --difficulty medium,hard --limit 18 --preset default-single
+.venv/bin/python code_bench.py plan --agentic --limit 12 --preset default-agentic
+
+# 3. Track A — Single-turn coding (LiveCodeBench v6 / HumanEval+ / MBPP+ / BigCodeBench-Hard / builtin-code)
+.venv/bin/python code_bench.py run --suite builtin-code --preset fast-smoke
+.venv/bin/python code_bench.py run --suite livecodebench --difficulty medium,hard --limit 18 --preset default-single
+.venv/bin/python code_bench.py run --suite humaneval+ --limit 30 --preset jev-ablation
+
+# 4. Track B — Multi-file agentic tool-calling (tests passthrough vs m3judge+Jev vs diffgate vs diffgate-jev vs driver)
+.venv/bin/python code_bench.py run-agentic --limit 12 --preset default-agentic
+
+# 5. Custom MoA designs & model combinations
+.venv/bin/python code_bench.py run --suite livecodebench --limit 12 \
+  --design-file examples/custom_designs.json \
+  --designs "baseline:minimax-m3,baseline:glm-5.3-go,custom:glm53-agg-panel,custom:jev-select-glm-ds-mm"
+
+# 6. Merge & compare multiple saved JSON reports, or render editorial HTML infographic
+.venv/bin/python code_bench.py compare results/code_bench_*.json
+.venv/bin/python code_bench.py html          # -> results/report.html
+```
+
+### Using external coding benchmark tools against `server.py`
+
+`server.py` also exposes named virtual routes (`baseline:<model>`, `design:<name>`, `agent:<name>`) on `/v1/models` and `/v1/chat/completions`, so tools like EvalPlus, BigCodeBench, Aider Polyglot, Inspect AI, or mini-SWE-agent can test any single model or MoA design against one server:
+
+```bash
+MOA_ENFORCE_OPENCODE_POLICY=1 .venv/bin/python server.py
+./scripts/run_external_bench.sh evalplus design:jev-select
+```

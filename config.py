@@ -10,12 +10,12 @@ from dotenv import load_dotenv
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
-# --- MOA recipe: 3 proposers (one per provider) + 1 aggregator ---------------
-# Set these to whatever the benchmark (`bench.py`) tells you wins.
-# Panel (proposers) + judge (aggregator). Default = your Fusion-style recipe.
-_raw_proposers = os.getenv("MOA_PROPOSERS", "minimax-m3,mimo-v2.5,deepseek-v4-flash")
+# --- MOA recipe: benchmark-winning Option 1 (LiveCodeBench HARD + Agentic) ---
+# Set these to whatever the benchmark (`code_bench.py`) tells you wins.
+# Panel (proposers) + judge (aggregator).
+_raw_proposers = os.getenv("MOA_PROPOSERS", "gpt-6-luna,glm-5.3-flash-go,deepseek-v4-pro")
 PROPOSERS = [p.strip() for p in _raw_proposers.split(",") if p.strip()]
-AGGREGATOR = os.getenv("MOA_AGGREGATOR", "deepseek-v4-pro")
+AGGREGATOR = os.getenv("MOA_AGGREGATOR", "gpt-6-luna")
 
 # Proposer layers before final aggregation (1 = simplest, 2 = extra refinement).
 LAYERS = int(os.getenv("MOA_LAYERS", "1"))
@@ -48,9 +48,9 @@ AGGREGATOR_REASONING = os.getenv("MOA_AGGREGATOR_REASONING", "medium")
 #                   3 panel outputs through the LLM aggregator (use M3 as-is /
 #                   M3 + supplements / aggregator writes its own). Performance-first.
 #   "passthrough" = straight to the judge, no panel (single-model, judge-heavy).
-TOOL_MODE = os.getenv("MOA_TOOL_MODE", "driver")
+TOOL_MODE = os.getenv("MOA_TOOL_MODE", "m3judge")
 # Cheap model that drives the tool/reasoning loop in "driver" mode.
-MOA_DRIVER = os.getenv("MOA_DRIVER", "deepseek-v4-flash")
+MOA_DRIVER = os.getenv("MOA_DRIVER", "glm-5.3-flash-go")
 # Panel mode: cap each injected draft (the judge already has the full conversation,
 # so full drafts just balloon its input). 0 = no trim.
 PANEL_DRAFT_MAX_CHARS = int(os.getenv("MOA_DRAFT_MAX_CHARS", "1500"))
@@ -59,9 +59,9 @@ PANEL_DRAFT_MAX_CHARS = int(os.getenv("MOA_DRAFT_MAX_CHARS", "1500"))
 # Strongest model; drives tools. Must be OpenAI-protocol (so it can emit tool
 # calls) -> MiniMax's OpenAI-compatible endpoint (direct, uses your MiniMax key).
 MOA_STRONG = os.getenv("MOA_STRONG", "minimax-m3-oai")
-MOA_SUMMARIZER = os.getenv("MOA_SUMMARIZER", "deepseek-v4-flash")
+MOA_SUMMARIZER = os.getenv("MOA_SUMMARIZER", "deepseek-v4.1-flash")
 # The "other two" panel models used (with M3) in 3-outcome final synthesis.
-MOA_PANEL_OTHERS = [m.strip() for m in os.getenv("MOA_PANEL_OTHERS", "mimo-v2.5,deepseek-v4-flash").split(",") if m.strip()]
+MOA_PANEL_OTHERS = [m.strip() for m in os.getenv("MOA_PANEL_OTHERS", "glm-5.3-flash-go,gpt-6-luna").split(",") if m.strip()]
 MOA_JUDGE_ROUNDS = int(os.getenv("MOA_JUDGE_ROUNDS", "2"))    # max reject->rethink rounds
 # M3 (MiniMax-direct) can stall on big agentic payloads. Give it a generous
 # timeout; if a propose call still exceeds it, fall back to MOA_M3_FALLBACK
@@ -86,6 +86,7 @@ MODEL_REASONING_DEFAULTS = {
     "minimax-m3.1-flash-oai": os.getenv("DIFFGATE_M31_REASONING", "max"),
     "deepseek-v4.1-flash": os.getenv("DIFFGATE_DEEPSEEK_V41_REASONING", "max"),
     "glm-5.3-flash": os.getenv("DIFFGATE_GLM_53_FLASH_REASONING", "max"),
+    "glm-5.3-flash-go": os.getenv("DIFFGATE_GLM_53_FLASH_REASONING", "max"),
     "gemini-4-argon": os.getenv("DIFFGATE_GEMINI_ARGON_REASONING", "high"),
 }
 
@@ -98,6 +99,9 @@ SUMMARY_SYSTEM = (
     "Summarize the user's current task/request in 100 words or fewer. Capture the "
     "goal and key constraints. Output only the summary, no preamble."
 )
+# Cache task summaries per conversation so tool-loop turns do not re-summarize
+# the same user request on every step (cuts m3judge/diffgate OpenCode Go burn ~85%).
+SUMMARY_CACHE_SIZE = int(os.getenv("MOA_SUMMARY_CACHE_SIZE", "256"))
 # Tool-call review is Jev (TypeSafe System One), not the LLM aggregator.
 # POST https://api.typesafe.ai/v1/systemone — typed decisions, no generated text.
 # https://docs.typesafe.ai/api
@@ -202,3 +206,134 @@ AGGREGATOR_SYSTEM_PROMPT = (
     "Reply only with the final answer. Never mention that candidates were provided "
     "or describe your synthesis process."
 )
+
+# Code-focused synthesis prompts (no Markdown essays/tables that hurt pass@1).
+CODE_AGGREGATOR_SYSTEM_PROMPT = (
+    "You are a senior software engineer acting as the aggregator in a Mixture-of-Agents "
+    "programming system. You are given a programming task and several candidate solutions "
+    "from different AI models.\n\n"
+    "RULES:\n"
+    "1. Critically audit every candidate for algorithmic correctness, time/space complexity, "
+    "edge cases (empty inputs, ties, negative values, integer overflow, boundary conditions, "
+    "exact I/O format, exact function signatures/imports), and subtle bugs.\n"
+    "2. Do NOT blindly copy the majority or the longest candidate; synthesize the single "
+    "most correct, clean, runnable solution.\n"
+    "3. Output ONLY the final runnable code inside a single fenced ```python code block "
+    "(unless the task explicitly asks for another language or format). "
+    "Do not include explanations, comparison tables, headings, or mention candidates."
+)
+
+CODE_3OUTCOME_SYSTEM_PROMPT = (
+    "You are a strict code judge. You are given a programming task and candidate solutions; "
+    "Candidate A comes from the strongest primary model.\n"
+    "Choose the best strategy and output ONLY the final runnable code inside a single fenced "
+    "```python code block (no prose, no headings, no mention of candidates):\n"
+    "1. If Candidate A is completely correct, fast enough, and handles all edge cases, output A unchanged.\n"
+    "2. If Candidate A has a bug or misses edge cases that another candidate fixes, patch A cleanly.\n"
+    "3. If all candidates are flawed, write a clean correct solution from scratch."
+)
+
+CODE_CRITIQUE_SYSTEM_PROMPT = (
+    "You are an adversarial code reviewer. Inspect the candidate solution against the task "
+    "specification. Look for concrete bugs, failing edge cases, wrong signatures, wrong I/O "
+    "format, or time-limit risks. Be concise:\n"
+    "- If the solution is completely correct, reply ONLY with: LGTM\n"
+    "- Otherwise list each concrete bug and the exact fix in bullet points."
+)
+
+CODE_REFINE_SYSTEM_PROMPT = (
+    "You are a senior engineer. Given the task, an initial solution, and a code review, "
+    "produce the final corrected solution. Ignore false positives in the review, fix all real "
+    "bugs, and output ONLY the final runnable code inside a single fenced ```python code block."
+)
+
+# Synthesis prompt selector for production proxy & MOA orchestration:
+#   "code"  (default) = CODE_AGGREGATOR_SYSTEM_PROMPT / CODE_3OUTCOME_SYSTEM_PROMPT
+#                       (+25% pass@1 on LiveCodeBench HARD vs essay prompt, -18% tokens).
+#   "essay"           = original Markdown/tables/Bottom-Line AGGREGATOR_SYSTEM_PROMPT.
+#   "auto"            = use code prompt when coding cues are detected, else essay prompt.
+MOA_PROMPT_STYLE = os.getenv("MOA_PROMPT_STYLE", "code").strip().lower()
+
+_CODE_CUES = (
+    "```", "def ", "class ", "function ", "import ", "return ", "traceback",
+    "pytest", "unittest", "stdin", "stdout", ".py", ".ts", ".js", ".go", ".rs",
+    ".cpp", ".java", "algorithm", "implement", "refactor", "debug", "bug", "sql",
+)
+
+
+def _looks_like_coding(messages) -> bool:
+    if not messages:
+        return True
+    blob = " ".join(
+        str(m.get("content") or "")
+        for m in messages
+        if isinstance(m, dict) and m.get("role") in ("user", "system")
+    ).lower()
+    return any(cue in blob for cue in _CODE_CUES)
+
+
+def aggregator_system_prompt(messages=None) -> str:
+    style = (MOA_PROMPT_STYLE or "code").strip().lower()
+    if style == "essay":
+        return AGGREGATOR_SYSTEM_PROMPT
+    if style == "auto":
+        return CODE_AGGREGATOR_SYSTEM_PROMPT if _looks_like_coding(messages) else AGGREGATOR_SYSTEM_PROMPT
+    return CODE_AGGREGATOR_SYSTEM_PROMPT
+
+
+def synth_3outcome_system_prompt(messages=None) -> str:
+    style = (MOA_PROMPT_STYLE or "code").strip().lower()
+    if style == "essay":
+        return SYNTH_3OUTCOME_SYSTEM
+    if style == "auto":
+        return CODE_3OUTCOME_SYSTEM_PROMPT if _looks_like_coding(messages) else SYNTH_3OUTCOME_SYSTEM
+    return CODE_3OUTCOME_SYSTEM_PROMPT
+
+# TypeSafe Jev schemas for coding MoA designs (non-generative, ultra-cheap).
+JEV_CODE_ESCALATE_MIN = float(os.getenv("JEV_CODE_ESCALATE_MIN", "0.75"))
+JEV_CODE_ESCALATE_QUESTIONS = {
+    "solution_sound": {
+        "type": "noul",
+        "instructions": (
+            "Does `candidate_solution` completely and correctly solve `problem`, "
+            "including edge cases, exact function signature/I/O format, and algorithmic complexity?"
+        ),
+        "criteria": {
+            "true": (
+                "The logic is clearly sound, handles boundary/edge cases, matches required "
+                "signature or stdin/stdout format, and will not time out."
+            ),
+            "false": (
+                "There is a likely bug, missing edge case, wrong I/O/signature, syntax issue, "
+                "or algorithmic complexity risk — or the problem is tricky enough to warrant a second opinion."
+            ),
+        },
+    },
+    "difficulty": {
+        "type": "score",
+        "instructions": "How hard is this programming problem?",
+        "criteria": [
+            "Trivial implementation (1-2/10)",
+            "Simple standard logic (3-4/10)",
+            "Moderate with tricky edge cases (5-6/10)",
+            "Hard algorithmic or multi-constraint task (7-8/10)",
+            "Very hard competitive / subtle invariants task (9-10/10)",
+        ],
+    },
+}
+
+JEV_DIFFGATE_QUESTIONS = {
+    "sound_next_step": JEV_REVIEW_QUESTIONS["sound_next_step"],
+    "defect": JEV_REVIEW_QUESTIONS["defect"],
+    "step_difficulty": {
+        "type": "score",
+        "instructions": "How risky or difficult is this agent tool step to get right?",
+        "criteria": [
+            "Trivial read/list/check (1-2/10)",
+            "Routine safe step (3-4/10)",
+            "Moderate code edit or test debugging (5-6/10)",
+            "Tricky multi-file refactor or subtle bug fix (7-8/10)",
+            "High-risk edit easy to get subtly wrong (9-10/10)",
+        ],
+    },
+}

@@ -833,13 +833,13 @@ def test_other_tool_modes_do_not_enter_diffgate(monkeypatch):
     assert json.loads(resp.body)["id"] == "pass-up"
 
 
-def test_default_tool_mode_remains_driver():
+def test_default_tool_mode_is_m3judge():
     text = open(os.path.join(ROOT, "config.py"), encoding="utf-8").read()
-    assert 'os.getenv("MOA_TOOL_MODE", "driver")' in text
+    assert 'os.getenv("MOA_TOOL_MODE", "m3judge")' in text
     env = os.environ.copy()
     env.pop("MOA_TOOL_MODE", None)
     proc = subprocess.run(
-        [sys.executable, "-c", "import config; assert config.TOOL_MODE == 'driver'"],
+        [sys.executable, "-c", "import config; assert config.TOOL_MODE == 'm3judge'"],
         cwd=ROOT, env=env, capture_output=True, text=True,
     )
     assert proc.returncode == 0, proc.stderr

@@ -1,0 +1,1223 @@
+"""Modular MoA design engine for programming benchmarks and virtual proxy routing.
+
+Supports both:
+  1. Single-turn coding designs (single baselines, classic MoA essay/code, 2-layer MoA,
+     3-outcome synthesis, TypeSafe Jev best-of-N selector, Jev top-2 + aggregator,
+     Jev confidence escalation gate, and cross-model critique-refine).
+  2. Agentic multi-turn tool-calling designs (passthrough baseline, m3judge w/ Jev,
+     policy-clean diffgate, diffgate-jev hybrid, Fusion driver, and advisory panel).
+
+All preset models strictly follow the experiment policy:
+  - MiniMax Token Plan (MiniMax-M3, MiniMax-M3.1-flash, MiniMax-M2.7)
+  - OpenCode Go (DeepSeek V4*, GLM 5.3 / GLM 5.3 Flash, GPT Luna, Qwen, MiMo)
+  - TypeSafe Jev (jev-latest)
+  - Blocked on OpenCode Go: Argon, Kimi, GLM-4 / GLM-5.4.
+"""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import hashlib
+import json
+import logging
+import os
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import config
+import moa
+import providers
+
+log = logging.getLogger("moa_designs")
+
+
+# ---------------------------------------------------------------------------
+# Draft cache (disk-backed so comparing MoA designs reuses proposer drafts)
+# ---------------------------------------------------------------------------
+class DraftCache:
+    """Thread/async-safe JSON cache for single-turn proposer outputs + token usage."""
+
+    def __init__(self, path: Optional[str] = None, enabled: bool = True):
+        self.path = path
+        self.enabled = enabled
+        self._data: Dict[str, dict] = {}
+        self._lock = asyncio.Lock()
+        if self.enabled and self.path and os.path.exists(self.path):
+            try:
+                with open(self.path, encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    self._data = loaded
+            except Exception as e:  # noqa: BLE001
+                log.warning("DraftCache failed to load %s: %s", self.path, e)
+
+    @staticmethod
+    def make_key(
+        model_key: str,
+        messages: List[dict],
+        temperature: float,
+        max_tokens: int,
+        reasoning: Optional[str],
+    ) -> str:
+        blob = json.dumps(
+            {
+                "m": model_key,
+                "u": providers._upstream_id(model_key),
+                "msgs": messages,
+                "t": round(float(temperature), 4),
+                "mt": int(max_tokens),
+                "r": (reasoning or "").lower(),
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:24]
+
+    def get(self, key: str) -> Optional[dict]:
+        if not self.enabled:
+            return None
+        return self._data.get(key)
+
+    async def set(self, key: str, entry: dict) -> None:
+        if not self.enabled:
+            return
+        async with self._lock:
+            self._data[key] = entry
+            if self.path:
+                os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+                tmp = self.path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self._data, f, ensure_ascii=False)
+                os.replace(tmp, self.path)
+
+
+# ---------------------------------------------------------------------------
+# Design specification
+# ---------------------------------------------------------------------------
+@dataclasses.dataclass
+class DesignSpec:
+    name: str
+    kind: str  # single | classic_essay | classic_code | three_outcome_code | jev_select | jev_top2_agg | jev_escalate | critique_refine | agent_passthrough | agent_m3judge | agent_diffgate | agent_diffgate_jev | agent_driver | agent_panel
+    description: str
+    params: Dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    def referenced_models(self) -> List[str]:
+        """Return every logical model key referenced by this design (for policy validation)."""
+        found: List[str] = []
+        p = self.params
+        for k in (
+            "model", "primary", "aggregator", "fast_model", "critic", "refiner",
+            "driver", "fallback", "summarizer", "difficulty_model", "judge1", "judge2",
+        ):
+            v = p.get(k)
+            if isinstance(v, str) and v:
+                found.append(v)
+        for k in ("proposers", "others", "panel", "panel_others"):
+            vs = p.get(k)
+            if isinstance(vs, list):
+                found.extend(m for m in vs if isinstance(m, str) and m)
+        return sorted(set(found))
+
+    def validate_policy(self) -> None:
+        """Verify all models exist in providers.MODELS and obey OpenCode Go blocklist."""
+        for m in self.referenced_models():
+            if m not in providers.MODELS:
+                raise ValueError(f"Design {self.name!r} references unknown model key {m!r}")
+            providers.assert_model_allowed(m)
+
+    def uses_jev(self) -> bool:
+        return self.kind in ("jev_select", "jev_top2_agg", "jev_escalate", "agent_m3judge", "agent_diffgate_jev")
+
+    def is_agentic(self) -> bool:
+        return self.kind.startswith("agent_")
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "kind": self.kind,
+            "description": self.description,
+            "params": self.params,
+            "models": self.referenced_models(),
+            "uses_jev": self.uses_jev(),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Helper completion with cache + fair token accounting
+# ---------------------------------------------------------------------------
+async def _complete_cached(
+    model_key: str,
+    messages: List[dict],
+    temperature: float,
+    max_tokens: int,
+    reasoning: Optional[str],
+    cache: Optional[DraftCache] = None,
+) -> Tuple[str, bool]:
+    """Call `providers.complete` with optional disk caching.
+
+    Returns (text, from_cache). Even on a cache hit, the originally recorded token
+    usage is replayed into the active `providers.usage_scope()` so every design's
+    end-to-end token cost stays scientifically fair.
+    """
+    providers.assert_model_allowed(model_key)
+    eff_reasoning = reasoning if reasoning is not None else config.reasoning_for(model_key, "minimal")
+    key = DraftCache.make_key(model_key, messages, temperature, max_tokens, eff_reasoning) if cache else None
+    if cache and key:
+        hit = cache.get(key)
+        if hit and isinstance(hit.get("text"), str):
+            u = hit.get("usage") or {}
+            providers.record_llm_usage(
+                model_key,
+                providers.provider_of(model_key),
+                int(u.get("prompt_tokens", 0)),
+                int(u.get("completion_tokens", 0)),
+                int(u.get("total_tokens", 0)),
+                float(u.get("latency_s", 0.0)),
+            )
+            return hit["text"], True
+
+    call_timeout = float(os.getenv("MOA_BENCH_CALL_TIMEOUT", "110"))
+    with providers.usage_scope() as sub:
+        text = await asyncio.wait_for(
+            providers.complete(model_key, messages, temperature, max_tokens, eff_reasoning),
+            timeout=call_timeout,
+        )
+
+    # Propagate real usage to parent scope (if any) and store in cache.
+    prov = providers.provider_of(model_key)
+    mstats = sub["by_model"].get(model_key) or {}
+    pt = int(mstats.get("prompt_tokens", 0))
+    ct = int(mstats.get("completion_tokens", 0))
+    tt = int(mstats.get("total_tokens", 0))
+    lat = float(mstats.get("latency_s", 0.0))
+    providers.record_llm_usage(model_key, prov, pt, ct, tt, lat)
+
+    if cache and key and text:
+        await cache.set(
+            key,
+            {
+                "model": model_key,
+                "text": text,
+                "usage": {
+                    "prompt_tokens": pt,
+                    "completion_tokens": ct,
+                    "total_tokens": tt,
+                    "latency_s": lat,
+                },
+            },
+        )
+    return text, False
+
+
+def _clip(text: str, n: int) -> str:
+    text = text or ""
+    if len(text) <= n:
+        return text
+    return text[:n].rstrip() + " …[truncated]"
+
+
+def _build_custom_agg_messages(system_prompt: str, messages: List[dict], proposals: List[str],
+                               labels: Optional[List[str]] = None) -> List[dict]:
+    blocks = []
+    for i, c in enumerate(proposals):
+        lbl = labels[i] if labels and i < len(labels) else f"Candidate {i + 1}"
+        blocks.append(f"[{lbl}]\n{c}")
+    agg_block = f"{system_prompt}\n\n" + "\n\n".join(blocks)
+    sys_parts = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
+    rest = [m for m in messages if m.get("role") != "system"]
+    combined = ("\n\n".join(sys_parts) + "\n\n" + agg_block) if sys_parts else agg_block
+    return [{"role": "system", "content": combined}, *rest]
+
+
+def _problem_text(messages: List[dict]) -> str:
+    parts = []
+    for m in messages:
+        if m.get("role") in ("system", "user") and m.get("content"):
+            c = m["content"]
+            if isinstance(c, list):
+                c = " ".join(p.get("text", "") for p in c if isinstance(p, dict))
+            parts.append(str(c))
+    return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# TypeSafe Jev helpers for coding selection, ranking & escalation
+# ---------------------------------------------------------------------------
+def build_jev_select_payload(problem: str, candidates: List[Tuple[str, str]]) -> Tuple[dict, dict]:
+    """Build (state, questions) for TypeSafe Jev best-of-N code selection."""
+    per_cand_cap = max(3000, min(14000, (config.JEV_STATE_CHAR_BUDGET - 12000) // max(1, len(candidates))))
+    cand_map: Dict[str, str] = {}
+    choice_criteria: Dict[str, str] = {}
+    questions: Dict[str, dict] = {}
+    for i, (label, code_text) in enumerate(candidates):
+        cid = f"cand_{i}"
+        cand_map[cid] = _clip(code_text, per_cand_cap)
+        choice_criteria[cid] = (
+            f"Candidate {cid} ({label}) is the most correct, bug-free, complete solution "
+            f"handling edge cases, exact signature/I/O format, and complexity constraints."
+        )
+        questions[f"score_{i}"] = {
+            "type": "score",
+            "instructions": (
+                f"Rate how likely `candidates.{cid}` is to pass all hidden unit tests for `problem`."
+            ),
+            "criteria": [
+                "Broken syntax, wrong interface, or completely incorrect logic",
+                "Major algorithmic flaw or fails basic test cases",
+                "Mostly right but misses subtle edge cases or complexity limits",
+                "Solid solution likely to pass almost all tests",
+                "Clean, optimal, bug-free solution handling all edge cases",
+            ],
+        }
+    questions["best_candidate"] = {
+        "type": "choice",
+        "instructions": (
+            "Which single candidate in `candidates` is most likely to pass 100% of hidden unit tests for `problem`?"
+        ),
+        "criteria": choice_criteria,
+    }
+    state = {
+        "problem": _clip(problem, 10000),
+        "candidates": cand_map,
+    }
+    return state, questions
+
+
+def pick_best_from_jev(answers: dict, n: int) -> Tuple[int, List[float]]:
+    """Return (best_index, per_candidate_scores) from Jev answers."""
+    scores: List[float] = []
+    for i in range(n):
+        sc = (answers or {}).get(f"score_{i}") or {}
+        try:
+            scores.append(float(sc.get("score", 0.0)))
+        except (TypeError, ValueError):
+            scores.append(0.0)
+    choice = str(((answers or {}).get("best_candidate") or {}).get("choice") or "")
+    if choice.startswith("cand_"):
+        try:
+            idx = int(choice.split("_", 1)[1])
+            if 0 <= idx < n:
+                return idx, scores
+        except ValueError:
+            pass
+    if scores and any(s > 0 for s in scores):
+        return max(range(n), key=lambda i: scores[i]), scores
+    return 0, scores
+
+
+async def jev_select_candidates(problem: str, candidates: List[Tuple[str, str]]) -> Tuple[int, List[float], bool]:
+    """Ask TypeSafe Jev to pick & score candidates. Returns (best_idx, scores, ok)."""
+    if len(candidates) <= 1:
+        return 0, [1.0] * len(candidates), True
+    state, questions = build_jev_select_payload(problem, candidates)
+    try:
+        data = await providers.jev_systemone(state, questions, config.JEV_MODEL)
+        best_idx, scores = pick_best_from_jev(data.get("answers") or {}, len(candidates))
+        return best_idx, scores, True
+    except Exception as e:  # noqa: BLE001
+        log.warning("jev_select failed (defaulting to candidate 0): %s", e)
+        return 0, [0.0] * len(candidates), False
+
+
+async def jev_check_escalation(problem: str, draft: str) -> Tuple[float, float, bool]:
+    """Ask TypeSafe Jev if a single fast draft is bug-free. Returns (sound_noul, difficulty_0_to_10, ok)."""
+    state = {
+        "problem": _clip(problem, 12000),
+        "candidate_solution": _clip(draft, 24000),
+    }
+    try:
+        data = await providers.jev_systemone(state, config.JEV_CODE_ESCALATE_QUESTIONS, config.JEV_MODEL)
+        ans = data.get("answers") or {}
+        noul = float((ans.get("solution_sound") or {}).get("noul", 0.0))
+        # Jev Score over 5 criteria (indices 0..4) returns an expected value in [0.0, 4.0].
+        raw_diff = (ans.get("difficulty") or {}).get("score", 2.0)
+        diff_f = max(0.0, min(4.0, float(raw_diff)))
+        diff_10 = 1.0 + (diff_f / 4.0) * 9.0
+        return noul, round(diff_10, 2), True
+    except Exception as e:  # noqa: BLE001
+        log.warning("jev_check_escalation failed (escalating safely): %s", e)
+        return 0.0, 10.0, False
+
+
+# ---------------------------------------------------------------------------
+# Single-turn MoA design runner
+# ---------------------------------------------------------------------------
+async def run_single_turn_design(
+    spec: DesignSpec,
+    messages: List[dict],
+    *,
+    cache: Optional[DraftCache] = None,
+) -> Tuple[str, dict]:
+    """Execute one single-turn coding design. Returns (answer_text, metadata)."""
+    spec.validate_policy()
+    p = spec.params
+    kind = spec.kind
+    meta: Dict[str, Any] = {"design": spec.name, "kind": kind, "cache_hits": 0}
+
+    with providers.policy_enforced_scope(True):
+        if kind == "single":
+            model = p["model"]
+            temp = float(p.get("temperature", 0.2))
+            max_tok = int(p.get("max_tokens", 16384))
+            reasoning = p.get("reasoning", config.reasoning_for(model, "medium"))
+            text, hit = await _complete_cached(model, messages, temp, max_tok, reasoning, cache=cache)
+            meta["cache_hits"] += int(hit)
+            return text, meta
+
+        if kind in ("classic_essay", "classic_code"):
+            proposers: List[str] = list(p["proposers"])
+            aggregator: str = p["aggregator"]
+            layers = max(1, int(p.get("layers", 1)))
+            p_temp = float(p.get("proposer_temp", 0.5))
+            a_temp = float(p.get("agg_temp", 0.2))
+            p_max = int(p.get("proposer_max_tokens", 16384))
+            a_max = int(p.get("agg_max_tokens", 16384))
+            p_reason = p.get("proposer_reasoning", "minimal")
+            a_reason = p.get("agg_reasoning", "medium")
+            sys_prompt = config.AGGREGATOR_SYSTEM_PROMPT if kind == "classic_essay" else config.CODE_AGGREGATOR_SYSTEM_PROMPT
+
+            cur_msgs = messages
+            proposals: List[str] = []
+            for layer_idx in range(layers):
+                async def _run_p(m: str):
+                    try:
+                        # Only cache layer 0 (later layers depend on earlier drafts)
+                        use_cache = cache if layer_idx == 0 else None
+                        txt, hit = await _complete_cached(m, cur_msgs, p_temp, p_max, p_reason, cache=use_cache)
+                        return m, txt, hit
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("design %s proposer %s failed: %s", spec.name, m, e)
+                        return m, "", False
+
+                res = await asyncio.gather(*[_run_p(m) for m in proposers])
+                proposals = [txt for _, txt, _ in res if txt]
+                meta["cache_hits"] += sum(int(h) for _, _, h in res)
+                if not proposals:
+                    break
+                cur_msgs = _build_custom_agg_messages(sys_prompt, messages, proposals)
+
+            meta["proposers_succeeded"] = len(proposals)
+            if not proposals:
+                text, _ = await _complete_cached(aggregator, messages, a_temp, a_max, a_reason, cache=None)
+                return text, meta
+            agg_msgs = _build_custom_agg_messages(sys_prompt, messages, proposals)
+            text, _ = await _complete_cached(aggregator, agg_msgs, a_temp, a_max, a_reason, cache=None)
+            return text, meta
+
+        if kind == "three_outcome_code":
+            primary: str = p["primary"]
+            others: List[str] = list(p.get("others") or [])
+            aggregator: str = p["aggregator"]
+            p_temp = float(p.get("proposer_temp", 0.4))
+            a_temp = float(p.get("agg_temp", 0.2))
+            p_max = int(p.get("proposer_max_tokens", 16384))
+            a_max = int(p.get("agg_max_tokens", 16384))
+            primary_reason = p.get("primary_reasoning", "medium")
+            other_reason = p.get("other_reasoning", "minimal")
+            a_reason = p.get("agg_reasoning", "medium")
+
+            async def _run_one(m: str, r: str, t: float):
+                try:
+                    txt, hit = await _complete_cached(m, messages, t, p_max, r, cache=cache)
+                    return m, txt, hit
+                except Exception as e:  # noqa: BLE001
+                    log.warning("design %s proposer %s failed: %s", spec.name, m, e)
+                    return m, "", False
+
+            tasks = [_run_one(primary, primary_reason, 0.2)] + [_run_one(m, other_reason, p_temp) for m in others]
+            res = await asyncio.gather(*tasks)
+            meta["cache_hits"] += sum(int(h) for _, _, h in res)
+            primary_ans = res[0][1]
+            other_answers = [txt for _, txt, _ in res[1:] if txt]
+            candidates = ([primary_ans] if primary_ans else []) + other_answers
+            if not candidates:
+                text, _ = await _complete_cached(aggregator, messages, a_temp, a_max, a_reason, cache=None)
+                return text, meta
+            labels = ["Candidate A — strongest primary model"] + [f"Candidate {chr(66 + i)}" for i in range(len(other_answers))]
+            if not primary_ans:
+                labels = [f"Candidate {chr(65 + i)}" for i in range(len(candidates))]
+            agg_msgs = _build_custom_agg_messages(config.CODE_3OUTCOME_SYSTEM_PROMPT, messages, candidates, labels=labels)
+            text, _ = await _complete_cached(aggregator, agg_msgs, a_temp, a_max, a_reason, cache=None)
+            return text, meta
+
+        if kind in ("jev_select", "jev_top2_agg"):
+            proposers = list(p["proposers"])
+            p_temp = float(p.get("proposer_temp", 0.4))
+            p_max = int(p.get("proposer_max_tokens", 16384))
+            p_reason = p.get("proposer_reasoning", "medium")
+
+            async def _run_p(m: str):
+                try:
+                    r = p.get("per_model_reasoning", {}).get(m, p_reason)
+                    txt, hit = await _complete_cached(m, messages, p_temp, p_max, r, cache=cache)
+                    return m, txt, hit
+                except Exception as e:  # noqa: BLE001
+                    log.warning("design %s proposer %s failed: %s", spec.name, m, e)
+                    return m, "", False
+
+            res = await asyncio.gather(*[_run_p(m) for m in proposers])
+            meta["cache_hits"] += sum(int(h) for _, _, h in res)
+            cands = [(m, txt) for m, txt, _ in res if txt]
+            if not cands:
+                return "", meta
+
+            prob = _problem_text(messages)
+            best_idx, scores, jev_ok = await jev_select_candidates(prob, cands)
+            meta["jev_ok"] = jev_ok
+            meta["jev_selected"] = cands[best_idx][0]
+            meta["jev_scores"] = {cands[i][0]: round(scores[i], 3) for i in range(len(cands))}
+
+            if kind == "jev_select":
+                return cands[best_idx][1], meta
+
+            # jev_top2_agg: pass only the top-2 Jev-ranked candidates to aggregator
+            ranked = sorted(range(len(cands)), key=lambda i: (i == best_idx, scores[i]), reverse=True)
+            top_cands = [cands[i] for i in ranked[:2]]
+            aggregator = p["aggregator"]
+            a_temp = float(p.get("agg_temp", 0.2))
+            a_max = int(p.get("agg_max_tokens", 16384))
+            a_reason = p.get("agg_reasoning", "medium")
+            agg_msgs = _build_custom_agg_messages(
+                config.CODE_3OUTCOME_SYSTEM_PROMPT,
+                messages,
+                [t for _, t in top_cands],
+                labels=["Candidate A — Jev top-ranked", "Candidate B — Jev runner-up"][: len(top_cands)],
+            )
+            text, _ = await _complete_cached(aggregator, agg_msgs, a_temp, a_max, a_reason, cache=None)
+            return text, meta
+
+        if kind == "jev_escalate":
+            fast_model = p["fast_model"]
+            fast_reason = p.get("fast_reasoning", config.reasoning_for(fast_model, "medium"))
+            fast_max = int(p.get("fast_max_tokens", 16384))
+            draft, hit = await _complete_cached(fast_model, messages, 0.2, fast_max, fast_reason, cache=cache)
+            meta["cache_hits"] += int(hit)
+
+            prob = _problem_text(messages)
+            noul, diff_10, jev_ok = await jev_check_escalation(prob, draft)
+            min_noul = float(p.get("escalate_min_noul", config.JEV_CODE_ESCALATE_MIN))
+            max_diff = float(p.get("escalate_max_diff", 7.0))
+            meta["jev_ok"] = jev_ok
+            meta["jev_noul"] = round(noul, 3)
+            meta["jev_difficulty"] = diff_10
+
+            if jev_ok and draft and noul >= min_noul and diff_10 <= max_diff:
+                meta["escalated"] = False
+                return draft, meta
+
+            meta["escalated"] = True
+            others = list(p.get("others") or [])
+            aggregator = p["aggregator"]
+            p_temp = float(p.get("proposer_temp", 0.4))
+            p_max = int(p.get("proposer_max_tokens", 16384))
+            p_reason = p.get("proposer_reasoning", "medium")
+            a_reason = p.get("agg_reasoning", "medium")
+
+            async def _run_other(m: str):
+                try:
+                    txt, h = await _complete_cached(m, messages, p_temp, p_max, p_reason, cache=cache)
+                    return m, txt, h
+                except Exception as e:  # noqa: BLE001
+                    log.warning("jev_escalate extra proposer %s failed: %s", m, e)
+                    return m, "", False
+
+            res = await asyncio.gather(*[_run_other(m) for m in others])
+            meta["cache_hits"] += sum(int(h) for _, _, h in res)
+            cands = ([draft] if draft else []) + [txt for _, txt, _ in res if txt]
+            labels = ["Candidate A — fast initial draft"] + [f"Candidate {chr(66 + i)} ({m})" for i, (m, txt, _) in enumerate(res) if txt]
+            agg_msgs = _build_custom_agg_messages(config.CODE_AGGREGATOR_SYSTEM_PROMPT, messages, cands, labels=labels)
+            text, _ = await _complete_cached(aggregator, agg_msgs, 0.2, int(p.get("agg_max_tokens", 16384)), a_reason, cache=None)
+            return text, meta
+
+        if kind == "critique_refine":
+            primary = p["primary"]
+            critic = p["critic"]
+            refiner = p.get("refiner", primary)
+            p_max = int(p.get("max_tokens", 16384))
+            draft, hit = await _complete_cached(
+                primary, messages, 0.2, p_max, p.get("primary_reasoning", "high"), cache=cache
+            )
+            meta["cache_hits"] += int(hit)
+            if not draft:
+                return "", meta
+
+            prob = _problem_text(messages)
+            critic_msgs = [
+                {"role": "system", "content": config.CODE_CRITIQUE_SYSTEM_PROMPT},
+                {"role": "user", "content": f"### TASK\n{prob}\n\n### CANDIDATE SOLUTION\n{draft}"},
+            ]
+            critique, _ = await _complete_cached(
+                critic, critic_msgs, 0.0, 2048, p.get("critic_reasoning", "medium"), cache=None
+            )
+            meta["critique_lgtm"] = critique.strip().upper().startswith("LGTM")
+            if meta["critique_lgtm"]:
+                return draft, meta
+
+            refine_msgs = [
+                {"role": "system", "content": config.CODE_REFINE_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        f"### TASK\n{prob}\n\n### INITIAL SOLUTION\n{draft}\n\n"
+                        f"### CODE REVIEW\n{critique}\n\nOutput ONLY the final corrected code."
+                    ),
+                },
+            ]
+            refined, _ = await _complete_cached(
+                refiner, refine_msgs, 0.2, p_max, p.get("refiner_reasoning", "high"), cache=None
+            )
+            return refined or draft, meta
+
+        raise ValueError(f"Unsupported single-turn design kind: {kind!r}")
+
+
+# ---------------------------------------------------------------------------
+# Agentic multi-turn tool-calling design runner
+# ---------------------------------------------------------------------------
+async def _jev_diffgate_review(
+    summary: str, messages: List[dict], tool_calls: list
+) -> Tuple[bool, str, int, bool]:
+    """Single TypeSafe Jev call returning (approve, reason, difficulty_1_to_10, ok)."""
+    state = moa.build_jev_review_state(summary, messages, tool_calls)
+    try:
+        data = await providers.jev_systemone(state, config.JEV_DIFFGATE_QUESTIONS, config.JEV_MODEL)
+        ans = data.get("answers") or {}
+        approve, reason = moa.verdict_from_jev(ans, config.JEV_APPROVE_MIN)
+        raw_diff = (ans.get("step_difficulty") or {}).get("score", 2.0)
+        diff_f = max(0.0, min(4.0, float(raw_diff)))
+        diff_10 = max(1, min(10, int(round(1.0 + (diff_f / 4.0) * 9.0))))
+        return approve, reason, diff_10, True
+    except Exception as e:  # noqa: BLE001
+        log.warning("jev diffgate review failed (fail-open approve, diff=1): %s", e)
+        return True, "", 1, False
+
+
+async def _propose_tool_step(
+    driver: str, fallback: Optional[str], body: dict, timeout: float, reasoning: Optional[str]
+) -> dict:
+    try:
+        return await providers.forward_chat_json(driver, body, timeout=timeout, reasoning=reasoning)
+    except Exception as e:  # noqa: BLE001
+        if not fallback or fallback == driver:
+            raise
+        log.warning("driver %s failed (%s); falling back to %s", driver, type(e).__name__, fallback)
+        return await providers.forward_chat_json(
+            fallback, body, timeout=timeout, reasoning=config.reasoning_for(fallback, reasoning or "medium")
+        )
+
+
+async def run_agent_turn_design(spec: DesignSpec, body: dict) -> Tuple[dict, dict]:
+    """Execute ONE agentic tool-bearing chat completion turn for `spec`.
+
+    Returns (openai_completion_json, turn_metadata).
+    """
+    spec.validate_policy()
+    p = spec.params
+    kind = spec.kind
+    messages: List[dict] = list(body.get("messages") or [])
+    post_tool = bool(messages and messages[-1].get("role") == "tool")
+    meta: Dict[str, Any] = {
+        "design": spec.name,
+        "kind": kind,
+        "post_tool": post_tool,
+        "judge_rounds": 0,
+        "jev_approved": 0,
+        "jev_rejected": 0,
+        "llm_approved": 0,
+        "llm_rejected": 0,
+        "difficulty": None,
+    }
+
+    with providers.policy_enforced_scope(True):
+        if kind == "agent_passthrough":
+            model = p["driver"]
+            reasoning = p.get("reasoning", config.reasoning_for(model, "medium"))
+            resp = await providers.forward_chat_json(model, body, reasoning=reasoning)
+            return resp, meta
+
+        if kind == "agent_driver":
+            driver = p["driver"]
+            panel_models = list(p.get("panel") or [])
+            aggregator = p["aggregator"]
+            d_reason = p.get("driver_reasoning", config.reasoning_for(driver, "minimal"))
+            driver_resp = await providers.forward_chat_json(driver, body, reasoning=d_reason)
+            choice = driver_resp["choices"][0]
+            dmsg = choice["message"]
+            if dmsg.get("tool_calls"):
+                return driver_resp, meta
+            # Final answer -> MoA synthesis
+            others = await moa.run_panel(messages, exclude=[driver], models=panel_models)
+            cands = ([dmsg.get("content") or ""] if dmsg.get("content") else []) + others
+            agg_msgs = _build_custom_agg_messages(
+                config.CODE_AGGREGATOR_SYSTEM_PROMPT, moa._sanitize_for_panel(messages), cands
+            )
+            answer = await providers.complete(
+                aggregator, agg_msgs, 0.2, int(p.get("agg_max_tokens", 8192)),
+                p.get("agg_reasoning", "high"),
+            )
+            return _wrap_final_json(spec.name, answer), meta
+
+        if kind == "agent_panel":
+            panel_models = list(p.get("panel") or [])
+            aggregator = p["aggregator"]
+            drafts = await moa.run_panel(messages, models=panel_models)
+            send_body = dict(moa.inject_panel_drafts(body, drafts))
+            resp = await providers.forward_chat_json(
+                aggregator, send_body, reasoning=p.get("agg_reasoning", "medium")
+            )
+            meta["drafts"] = len(drafts)
+            return resp, meta
+
+        if kind == "agent_m3judge":
+            driver = p["driver"]
+            fallback = p.get("fallback")
+            summarizer = p.get("summarizer", "deepseek-v4-flash")
+            panel_others = list(p.get("panel_others") or [])
+            aggregator = p["aggregator"]
+            rounds = int(p.get("judge_rounds", 2))
+            timeout = float(p.get("timeout", 180))
+            d_reason = p.get("driver_reasoning", config.reasoning_for(driver, "medium"))
+
+            if not post_tool:
+                resp = await _propose_tool_step(driver, fallback, body, timeout, d_reason)
+                return resp, meta
+
+            summary = await _summarize_with(summarizer, messages)
+            cur_body = body
+            for rnd in range(rounds + 1):
+                proposal = await _propose_tool_step(driver, fallback, cur_body, timeout, d_reason)
+                choice = proposal["choices"][0]
+                msg = choice["message"]
+                if not msg.get("tool_calls"):
+                    others = await moa.run_panel(messages, models=panel_others)
+                    agg = moa.build_3outcome_messages(summary, msg.get("content") or "", others)
+                    answer = await providers.complete(
+                        aggregator, agg, 0.2, int(p.get("agg_max_tokens", 8192)),
+                        p.get("agg_reasoning", "high"),
+                    )
+                    meta["judge_rounds"] = rnd
+                    return _wrap_final_json(spec.name, answer), meta
+
+                approve, reason = await moa.judge_review(summary, messages, msg["tool_calls"])
+                if approve:
+                    meta["jev_approved"] += 1
+                else:
+                    meta["jev_rejected"] += 1
+                meta["judge_rounds"] = rnd
+                if approve or rnd >= rounds:
+                    return proposal, meta
+                cur_body = moa.inject_rejection(body, msg["tool_calls"], reason)
+
+            return _wrap_final_json(spec.name, ""), meta
+
+        if kind in ("agent_diffgate", "agent_diffgate_jev"):
+            driver = p["driver"]
+            fallback = p.get("fallback")
+            summarizer = p.get("summarizer", "deepseek-v4-flash")
+            difficulty_model = p.get("difficulty_model", "deepseek-v4-flash")
+            judge1 = p.get("judge1", "glm-5.3-flash-go")
+            judge2 = p.get("judge2", "deepseek-v4-pro")
+            threshold = int(p.get("threshold", 6))
+            panel_others = list(p.get("panel") or [])
+            aggregator = p["aggregator"]
+            rounds = int(p.get("judge_rounds", 2))
+            timeout = float(p.get("timeout", 180))
+            d_reason = p.get("driver_reasoning", config.reasoning_for(driver, "max"))
+
+            if not post_tool:
+                resp = await _propose_tool_step(driver, fallback, body, timeout, d_reason)
+                return resp, meta
+
+            summary = await _summarize_with(summarizer, messages)
+            difficulty: Optional[int] = None
+            cur_body = body
+
+            for rnd in range(rounds + 1):
+                proposal = await _propose_tool_step(driver, fallback, cur_body, timeout, d_reason)
+                choice = proposal["choices"][0]
+                msg = choice["message"]
+                if not msg.get("tool_calls"):
+                    others = await moa.run_panel(messages, models=panel_others)
+                    agg = moa.build_3outcome_messages(summary, msg.get("content") or "", others)
+                    answer = await providers.complete(
+                        aggregator, agg, 0.2, int(p.get("agg_max_tokens", 8192)),
+                        p.get("agg_reasoning", "high"),
+                    )
+                    meta["judge_rounds"] = rnd
+                    meta["difficulty"] = difficulty
+                    return _wrap_final_json(spec.name, answer), meta
+
+                if kind == "agent_diffgate_jev":
+                    # Jev acts as Judge 1 + difficulty scorer in ONE call; LLM Judge 2 only if hard!
+                    j_ok, j_reason, j_diff, _ = await _jev_diffgate_review(summary, messages, msg["tool_calls"])
+                    difficulty = j_diff
+                    if j_ok:
+                        meta["jev_approved"] += 1
+                    else:
+                        meta["jev_rejected"] += 1
+                    verdicts: List[Tuple[bool, str]] = [(j_ok, j_reason)]
+                    if j_ok and difficulty > threshold and judge2:
+                        j2_ok, j2_reason = await moa.llm_tool_verdict(
+                            judge2, summary, messages, msg["tool_calls"], kind="previous_step"
+                        )
+                        if j2_ok:
+                            meta["llm_approved"] += 1
+                        else:
+                            meta["llm_rejected"] += 1
+                        verdicts.append((j2_ok, j2_reason))
+                else:
+                    if difficulty is None:
+                        difficulty = await moa.score_difficulty(summary, messages, difficulty_model)
+                    verdicts = []
+                    for j_kind, j_model in moa.judges_for_difficulty(difficulty, threshold, judge1, judge2):
+                        ok, why = await moa.llm_tool_verdict(
+                            j_model, summary, messages, msg["tool_calls"], kind=j_kind
+                        )
+                        if ok:
+                            meta["llm_approved"] += 1
+                        else:
+                            meta["llm_rejected"] += 1
+                        verdicts.append((ok, why))
+                        if not ok:
+                            break
+
+                approve, reason = moa.combine_verdicts(verdicts)
+                meta["judge_rounds"] = rnd
+                meta["difficulty"] = difficulty
+                if approve or rnd >= rounds:
+                    return proposal, meta
+                cur_body = moa.inject_rejection(body, msg["tool_calls"], reason)
+
+            return _wrap_final_json(spec.name, ""), meta
+
+        raise ValueError(f"Unsupported agentic design kind: {kind!r}")
+
+
+async def _summarize_with(model_key: str, messages: List[dict]) -> str:
+    return await moa.summarize_request(messages, model_key=model_key)
+
+
+def _wrap_final_json(model_name: str, content: str) -> dict:
+    return {
+        "id": f"chatcmpl-design-{int(time.time() * 1000)}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model_name,
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": "stop",
+        }],
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Built-in policy-compliant design catalog & experiment presets
+# ---------------------------------------------------------------------------
+def build_default_designs() -> Dict[str, DesignSpec]:
+    """Policy-compliant catalog using MiniMax Token Plan + OpenCode Go (no Argon/Kimi/GLM-4) + TypeSafe Jev."""
+    specs = [
+        # --- Single-model baselines (control group) ---
+        DesignSpec(
+            name="baseline:minimax-m3",
+            kind="single",
+            description="Single model baseline: MiniMax-M3 (medium reasoning)",
+            params={"model": "minimax-m3", "reasoning": "medium", "temperature": 0.2},
+        ),
+        DesignSpec(
+            name="baseline:minimax-m4",
+            kind="single",
+            description="Single model baseline: MiniMax-M4 (medium reasoning)",
+            params={"model": "minimax-m4", "reasoning": "medium", "temperature": 0.2},
+        ),
+        DesignSpec(
+            name="baseline:minimax-m3.1-flash",
+            kind="single",
+            description="Single model baseline: MiniMax-M3.1-flash (medium reasoning)",
+            params={"model": "minimax-m3.1-flash", "reasoning": "medium", "temperature": 0.2},
+        ),
+        DesignSpec(
+            name="baseline:deepseek-v4-pro",
+            kind="single",
+            description="Single model baseline: DeepSeek-V4-Pro via OpenCode Go (medium reasoning)",
+            params={"model": "deepseek-v4-pro", "reasoning": "medium", "temperature": 0.2},
+        ),
+        DesignSpec(
+            name="baseline:deepseek-v4.1-flash",
+            kind="single",
+            description="Single model baseline: DeepSeek-V4.1-Flash via OpenCode Go (medium reasoning)",
+            params={"model": "deepseek-v4.1-flash", "reasoning": "medium", "temperature": 0.2},
+        ),
+        DesignSpec(
+            name="baseline:glm-5.3-go",
+            kind="single",
+            description="Single model baseline: GLM-5.3 via OpenCode Go (medium reasoning)",
+            params={"model": "glm-5.3-go", "reasoning": "medium", "temperature": 0.2},
+        ),
+        DesignSpec(
+            name="baseline:glm-5.3-flash-go",
+            kind="single",
+            description="Single model baseline: GLM-5.3-Flash via OpenCode Go (medium reasoning)",
+            params={"model": "glm-5.3-flash-go", "reasoning": "medium", "temperature": 0.2},
+        ),
+        DesignSpec(
+            name="baseline:gpt-5.6-luna",
+            kind="single",
+            description="Single model baseline: GPT-5.6-Luna via OpenCode Go",
+            params={"model": "gpt-5.6-luna", "reasoning": "medium", "temperature": 1.0},
+        ),
+        DesignSpec(
+            name="baseline:gpt-6-luna",
+            kind="single",
+            description="Single model baseline: GPT-6-Luna via OpenCode Go",
+            params={"model": "gpt-6-luna", "reasoning": "medium", "temperature": 1.0},
+        ),
+        DesignSpec(
+            name="baseline:qwen3.7-plus",
+            kind="single",
+            description="Single model baseline: Qwen3.7-Plus via OpenCode Go",
+            params={"model": "qwen3.7-plus", "reasoning": "medium", "temperature": 0.2},
+        ),
+        DesignSpec(
+            name="baseline:qwen3.8-max",
+            kind="single",
+            description="Single model baseline: Qwen3.8-Max via OpenCode Go",
+            params={"model": "qwen3.8-max", "reasoning": "medium", "temperature": 0.2},
+        ),
+
+        # --- Single-turn MoA designs ---
+        DesignSpec(
+            name="classic-essay",
+            kind="classic_essay",
+            description="Original repo MoA prompt (Markdown/tables) — tests if essay prompt hurts coding",
+            params={
+                "proposers": ["minimax-m3", "glm-5.3-flash-go", "deepseek-v4.1-flash"],
+                "aggregator": "deepseek-v4-pro",
+                "proposer_reasoning": "minimal",
+                "agg_reasoning": "medium",
+                "layers": 1,
+            },
+        ),
+        DesignSpec(
+            name="classic-code",
+            kind="classic_code",
+            description="1-layer code MoA: [M3 + GLM-5.3-Flash + DS-V4.1-Flash] => DS-V4-Pro (code prompt)",
+            params={
+                "proposers": ["minimax-m3", "glm-5.3-flash-go", "deepseek-v4.1-flash"],
+                "aggregator": "deepseek-v4-pro",
+                "proposer_reasoning": "minimal",
+                "agg_reasoning": "medium",
+                "layers": 1,
+            },
+        ),
+        DesignSpec(
+            name="classic-code-think",
+            kind="classic_code",
+            description="1-layer code MoA with thinking ON for proposers: [M3 + GLM-5.3-Go + DS-V4-Pro] => M3",
+            params={
+                "proposers": ["minimax-m3", "glm-5.3-go", "deepseek-v4-pro"],
+                "aggregator": "minimax-m3",
+                "proposer_reasoning": "medium",
+                "proposer_temp": 0.2,
+                "agg_reasoning": "medium",
+                "layers": 1,
+            },
+        ),
+        DesignSpec(
+            name="classic-code-2layer",
+            kind="classic_code",
+            description="2-layer refinement code MoA: [M3.1-Flash + GLM-5.3-Flash + DS-V4.1-Flash] x2 => DS-V4-Pro",
+            params={
+                "proposers": ["minimax-m3.1-flash", "glm-5.3-flash-go", "deepseek-v4.1-flash"],
+                "aggregator": "deepseek-v4-pro",
+                "proposer_reasoning": "minimal",
+                "agg_reasoning": "medium",
+                "layers": 2,
+            },
+        ),
+        DesignSpec(
+            name="3outcome-code",
+            kind="three_outcome_code",
+            description="3-outcome code synthesis: Candidate A=MiniMax-M3 + [GLM-5.3-Flash, DS-V4.1-Flash] => GLM-5.3-Go",
+            params={
+                "primary": "minimax-m3",
+                "others": ["glm-5.3-flash-go", "deepseek-v4.1-flash"],
+                "aggregator": "glm-5.3-go",
+                "primary_reasoning": "medium",
+                "other_reasoning": "minimal",
+                "agg_reasoning": "medium",
+            },
+        ),
+        DesignSpec(
+            name="jev-select",
+            kind="jev_select",
+            description="TypeSafe Jev Best-of-N selector over [M3, DS-V4-Pro, GLM-5.3-Go] (zero aggregator tokens)",
+            params={
+                "proposers": ["minimax-m3", "deepseek-v4-pro", "glm-5.3-go"],
+                "proposer_reasoning": "medium",
+                "proposer_temp": 0.2,
+            },
+        ),
+        DesignSpec(
+            name="jev-select-flash",
+            kind="jev_select",
+            description="Ultra-cheap Jev selector over flash panel [M3.1-Flash, GLM-5.3-Flash, DS-V4.1-Flash]",
+            params={
+                "proposers": ["minimax-m3.1-flash", "glm-5.3-flash-go", "deepseek-v4.1-flash"],
+                "proposer_reasoning": "medium",
+                "proposer_temp": 0.2,
+            },
+        ),
+        DesignSpec(
+            name="jev-top2-agg",
+            kind="jev_top2_agg",
+            description="Jev ranks top-2 from [M3, DS-V4-Pro, GLM-5.3-Go, GPT-6-Luna] => M3 synthesizes top-2",
+            params={
+                "proposers": ["minimax-m3", "deepseek-v4-pro", "glm-5.3-go", "gpt-6-luna"],
+                "aggregator": "minimax-m3",
+                "proposer_reasoning": "medium",
+                "proposer_temp": 0.2,
+                "agg_reasoning": "medium",
+            },
+        ),
+        DesignSpec(
+            name="jev-escalate",
+            kind="jev_escalate",
+            description="Adaptive MoA: M3.1-Flash drafts -> Jev checks soundness -> escalates to panel+DS-V4-Pro if risky",
+            params={
+                "fast_model": "minimax-m3.1-flash",
+                "fast_reasoning": "medium",
+                "others": ["glm-5.3-flash-go", "deepseek-v4.1-flash"],
+                "aggregator": "deepseek-v4-pro",
+                "proposer_reasoning": "medium",
+                "proposer_temp": 0.2,
+                "agg_reasoning": "medium",
+                "escalate_min_noul": 0.75,
+                "escalate_max_diff": 7.0,
+            },
+        ),
+        DesignSpec(
+            name="critique-refine",
+            kind="critique_refine",
+            description="Adversarial review: MiniMax-M3 drafts -> DeepSeek-V4-Pro critiques -> MiniMax-M3 patches",
+            params={
+                "primary": "minimax-m3",
+                "critic": "deepseek-v4-pro",
+                "refiner": "minimax-m3",
+                "primary_reasoning": "medium",
+                "critic_reasoning": "medium",
+                "refiner_reasoning": "medium",
+            },
+        ),
+
+        # --- Agentic tool-calling designs (Track B) ---
+        DesignSpec(
+            name="agent:passthrough-m3",
+            kind="agent_passthrough",
+            description="Agentic baseline: MiniMax-M3-OAI directly drives tools (no MoA / no Jev)",
+            params={"driver": "minimax-m3-oai", "reasoning": "high"},
+        ),
+        DesignSpec(
+            name="agent:passthrough-m31-flash",
+            kind="agent_passthrough",
+            description="Agentic baseline: MiniMax-M3.1-Flash-OAI directly drives tools (max reasoning)",
+            params={"driver": "minimax-m3.1-flash-oai", "reasoning": "max"},
+        ),
+        DesignSpec(
+            name="agent:passthrough-ds-pro",
+            kind="agent_passthrough",
+            description="Agentic baseline: DeepSeek-V4-Pro directly drives tools",
+            params={"driver": "deepseek-v4-pro", "reasoning": "high"},
+        ),
+        DesignSpec(
+            name="agent:passthrough-glm53-flash",
+            kind="agent_passthrough",
+            description="Agentic baseline: GLM-5.3-Flash via OpenCode Go directly drives tools",
+            params={"driver": "glm-5.3-flash-go", "reasoning": "max"},
+        ),
+        DesignSpec(
+            name="agent:m3judge",
+            kind="agent_m3judge",
+            description="Repo m3judge: MiniMax-M3 drives tools + TypeSafe Jev gates steps + 3-outcome final (DS-V4-Pro)",
+            params={
+                "driver": "minimax-m3-oai",
+                "fallback": "minimax-m2.7",
+                "summarizer": "deepseek-v4.1-flash",
+                "panel_others": ["glm-5.3-flash-go", "deepseek-v4.1-flash"],
+                "aggregator": "deepseek-v4-pro",
+                "judge_rounds": 2,
+                "driver_reasoning": "high",
+                "agg_reasoning": "high",
+            },
+        ),
+        DesignSpec(
+            name="agent:diffgate-clean",
+            kind="agent_diffgate",
+            description="Policy-clean diffgate (no Argon/Kimi/GLM-4): M3.1-Flash driver, GLM-5.3-Flash J1, DS-V4-Pro J2",
+            params={
+                "driver": "minimax-m3.1-flash-oai",
+                "fallback": "minimax-m3-oai",
+                "summarizer": "deepseek-v4.1-flash",
+                "difficulty_model": "deepseek-v4.1-flash",
+                "judge1": "glm-5.3-flash-go",
+                "judge2": "deepseek-v4-pro",
+                "threshold": 6,
+                "panel": ["deepseek-v4.1-flash"],
+                "aggregator": "glm-5.3-go",
+                "judge_rounds": 2,
+                "driver_reasoning": "max",
+                "agg_reasoning": "high",
+            },
+        ),
+        DesignSpec(
+            name="agent:diffgate-jev",
+            kind="agent_diffgate_jev",
+            description="Hybrid diffgate+Jev: M3.1-Flash driver, Jev=J1+difficulty, DS-V4-Pro=J2 only when diff>6",
+            params={
+                "driver": "minimax-m3.1-flash-oai",
+                "fallback": "minimax-m3-oai",
+                "summarizer": "deepseek-v4.1-flash",
+                "judge2": "deepseek-v4-pro",
+                "threshold": 6,
+                "panel": ["glm-5.3-flash-go", "deepseek-v4.1-flash"],
+                "aggregator": "glm-5.3-go",
+                "judge_rounds": 2,
+                "driver_reasoning": "max",
+                "agg_reasoning": "high",
+            },
+        ),
+        DesignSpec(
+            name="agent:driver",
+            kind="agent_driver",
+            description="Fusion driver: GLM-5.3-Flash runs tool loop; panel + DeepSeek-V4-Pro synthesize final",
+            params={
+                "driver": "glm-5.3-flash-go",
+                "panel": ["minimax-m3.1-flash", "deepseek-v4.1-flash"],
+                "aggregator": "deepseek-v4-pro",
+                "driver_reasoning": "max",
+                "agg_reasoning": "high",
+            },
+        ),
+        DesignSpec(
+            name="agent:panel",
+            kind="agent_panel",
+            description="Advisory panel every turn: [M3.1-Flash, GLM-5.3-Flash] drafts injected into DS-V4-Pro",
+            params={
+                "panel": ["minimax-m3.1-flash", "glm-5.3-flash-go"],
+                "aggregator": "deepseek-v4-pro",
+                "agg_reasoning": "medium",
+            },
+        ),
+    ]
+    return {s.name: s for s in specs}
+
+
+DESIGNS: Dict[str, DesignSpec] = build_default_designs()
+
+EXPERIMENT_PRESETS: Dict[str, List[str]] = {
+    # Fast low-token shakeout comparing 2 baselines vs 3 distinct MoA architectures
+    "fast-smoke": [
+        "baseline:minimax-m3.1-flash",
+        "baseline:glm-5.3-flash-go",
+        "classic-code",
+        "jev-select-flash",
+        "jev-escalate",
+    ],
+    # Full single-turn comparison: baselines vs every MoA architecture
+    "default-single": [
+        "baseline:minimax-m3",
+        "baseline:minimax-m3.1-flash",
+        "baseline:deepseek-v4-pro",
+        "baseline:glm-5.3-go",
+        "baseline:glm-5.3-flash-go",
+        "classic-essay",
+        "classic-code",
+        "3outcome-code",
+        "jev-select",
+        "jev-escalate",
+        "critique-refine",
+    ],
+    # Focused Jev ablation: does Jev selection/gating beat single models & rival full aggregation?
+    "jev-ablation": [
+        "baseline:minimax-m3",
+        "baseline:minimax-m3.1-flash",
+        "baseline:deepseek-v4-pro",
+        "baseline:glm-5.3-go",
+        "jev-select",
+        "jev-select-flash",
+        "jev-top2-agg",
+        "jev-escalate",
+        "classic-code-think",
+    ],
+    # Does MoA improve cheap flash models enough to beat flagship single models?
+    "flash-moa-vs-flagship": [
+        "baseline:minimax-m3.1-flash",
+        "baseline:glm-5.3-flash-go",
+        "baseline:deepseek-v4.1-flash",
+        "baseline:minimax-m3",
+        "baseline:deepseek-v4-pro",
+        "jev-select-flash",
+        "classic-code-2layer",
+        "jev-escalate",
+    ],
+    # Full agentic tool-calling comparison (Track B)
+    "default-agentic": [
+        "agent:passthrough-m3",
+        "agent:passthrough-m31-flash",
+        "agent:passthrough-glm53-flash",
+        "agent:m3judge",
+        "agent:diffgate-clean",
+        "agent:diffgate-jev",
+        "agent:driver",
+    ],
+    # Fast agentic smoke test
+    "agentic-smoke": [
+        "agent:passthrough-m31-flash",
+        "agent:m3judge",
+        "agent:diffgate-jev",
+    ],
+}
+
+
+def resolve_design(name: str, extra: Optional[Dict[str, DesignSpec]] = None) -> DesignSpec:
+    """Resolve a design name, including dynamic `baseline:<model>[@reasoning]` shortcuts."""
+    catalog = {**DESIGNS, **(extra or {})}
+    if name in catalog:
+        return catalog[name]
+    if name.startswith("baseline:"):
+        rest = name[len("baseline:"):]
+        if "@" in rest:
+            model_key, reasoning = rest.split("@", 1)
+        else:
+            model_key, reasoning = rest, config.reasoning_for(rest, "medium")
+        if model_key not in providers.MODELS:
+            raise ValueError(f"Unknown baseline model key: {model_key!r}")
+        return DesignSpec(
+            name=name,
+            kind="single",
+            description=f"Dynamic single-model baseline: {model_key} (reasoning={reasoning})",
+            params={"model": model_key, "reasoning": reasoning, "temperature": 0.2},
+        )
+    if name.startswith("design:"):
+        inner = name[len("design:"):]
+        if inner in catalog:
+            return catalog[inner]
+    raise ValueError(f"Unknown design {name!r}. Run `python code_bench.py list-designs` to inspect options.")
+
+
+def load_custom_designs(path: str) -> Dict[str, DesignSpec]:
+    """Load additional custom DesignSpec definitions from a JSON file."""
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)
+    items = raw if isinstance(raw, list) else raw.get("designs", [])
+    out: Dict[str, DesignSpec] = {}
+    for item in items:
+        spec = DesignSpec(
+            name=item["name"],
+            kind=item["kind"],
+            description=item.get("description", ""),
+            params=item.get("params") or {},
+        )
+        out[spec.name] = spec
+    return out

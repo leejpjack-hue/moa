@@ -1,0 +1,41 @@
+{
+  "designs": [
+    {
+      "name": "custom:glm53-agg-panel",
+      "kind": "classic_code",
+      "description": "Custom 1-layer code MoA: [MiniMax-M3 + DeepSeek-V4.1-Flash + Qwen3.7-Plus] => GLM-5.3 (OpenCode Go)",
+      "params": {
+        "proposers": ["minimax-m3", "deepseek-v4.1-flash", "qwen3.7-plus"],
+        "aggregator": "glm-5.3-go",
+        "proposer_reasoning": "minimal",
+        "agg_reasoning": "high",
+        "layers": 1
+      }
+    },
+    {
+      "name": "custom:jev-select-glm-ds-mm",
+      "kind": "jev_select",
+      "description": "TypeSafe Jev selects best solution from [MiniMax-M3, DeepSeek-V4-Pro, GLM-5.3-Flash-Go]",
+      "params": {
+        "proposers": ["minimax-m3", "deepseek-v4-pro", "glm-5.3-flash-go"],
+        "proposer_reasoning": "high",
+        "proposer_temp": 0.2
+      }
+    },
+    {
+      "name": "custom:agent-glm53-m3judge",
+      "kind": "agent_m3judge",
+      "description": "Agentic m3judge with MiniMax-M3.1-Flash driver + TypeSafe Jev gate + GLM-5.3-Go final synthesis",
+      "params": {
+        "driver": "minimax-m3.1-flash-oai",
+        "fallback": "minimax-m3-oai",
+        "summarizer": "deepseek-v4-flash",
+        "panel_others": ["glm-5.3-flash-go", "deepseek-v4.1-flash"],
+        "aggregator": "glm-5.3-go",
+        "judge_rounds": 2,
+        "driver_reasoning": "max",
+        "agg_reasoning": "high"
+      }
+    }
+  ]
+}
