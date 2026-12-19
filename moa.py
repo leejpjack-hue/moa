@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+import contextlib
 import hashlib
 import json
 import logging
 import re
-from typing import AsyncIterator, List, Optional, Tuple
+import time
+from typing import Any, AsyncIterator, Awaitable, Callable, List, Optional, Sequence, Tuple
 
 import config
 import providers
@@ -156,6 +158,7 @@ def build_aggregation_messages(
     proposals: List[str],
     *,
     prompt_style: Optional[str] = None,
+    sample_notes: Optional[Sequence[str]] = None,
 ) -> List[dict]:
     """Combine the original conversation with candidate responses into the
     message list given to the aggregator (or to the next proposer layer).
@@ -177,10 +180,16 @@ def build_aggregation_messages(
         if system_parts else f"{agg_prompt}\n\n{untrusted_note}"
     )
 
-    refs = "\n\n".join(
-        f'<candidate id="{i + 1}">\n{_escape_xml_tag(c, "candidate")}\n</candidate>'
-        for i, c in enumerate(proposals)
-    )
+    ref_blocks = []
+    for i, c in enumerate(proposals):
+        note_attr = ""
+        if sample_notes and i < len(sample_notes) and sample_notes[i]:
+            safe_note = _safe_log(sample_notes[i], 220).replace('"', "'")
+            note_attr = f' verification="{safe_note}"'
+        ref_blocks.append(
+            f'<candidate id="{i + 1}"{note_attr}>\n{_escape_xml_tag(c, "candidate")}\n</candidate>'
+        )
+    refs = "\n\n".join(ref_blocks)
     cand_msg = {
         "role": "user",
         "content": (
@@ -189,6 +198,108 @@ def build_aggregation_messages(
         ),
     }
     return [{"role": "system", "content": combined_system}, *rest, cand_msg]
+
+
+def build_repair_messages(
+    messages: List[dict],
+    failed_code: str,
+    failure_summary: str,
+    *,
+    reference_draft: Optional[str] = None,
+) -> List[dict]:
+    """Build a targeted single-turn code repair prompt from public sample failures."""
+    rest = [m for m in messages if m.get("role") != "system"]
+    sys_parts = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
+    sys_content = "\n\n".join(sys_parts + [config.CODE_REPAIR_SYSTEM_PROMPT]) if sys_parts else config.CODE_REPAIR_SYSTEM_PROMPT
+    ref_block = ""
+    if reference_draft:
+        ref_block = (
+            f"\n\n<reference_candidate>\n{_escape_xml_tag(reference_draft, 'reference_candidate')}\n</reference_candidate>"
+        )
+    repair_msg = {
+        "role": "user",
+        "content": (
+            "Your previous synthesized solution failed public sample execution checks:\n"
+            f"Failure trace: {failure_summary}\n\n"
+            f"<previous_solution>\n{_escape_xml_tag(failed_code, 'previous_solution')}\n</previous_solution>"
+            f"{ref_block}\n\n"
+            "Fix the bug cleanly and output ONLY the complete corrected runnable Python code inside a single ```python block."
+        ),
+    }
+    return [{"role": "system", "content": sys_content}, *rest, repair_msg]
+
+
+async def gather_proposers_with_quorum(
+    items: Sequence[Tuple[str, Callable[[], Awaitable[Any]]]],
+    *,
+    is_valid: Callable[[Any], bool],
+    quorum: int = 2,
+    grace_s: float = 25.0,
+    min_wait_s: float = 0.0,
+    hard_timeout_s: float = 140.0,
+) -> List[Tuple[str, Any]]:
+    """Run proposer coroutines in parallel with quorum + straggler cutoff.
+
+    - Returns immediately once all proposers complete.
+    - Once `>= quorum` valid results arrive, allows at most `grace_s` extra seconds
+      (after `min_wait_s` has elapsed so intentional high-reasoning proposers are
+      not prematurely cancelled when fast minimal drafts finish early).
+    - Cancels and awaits any remaining stragglers cleanly so no background tasks leak.
+    """
+    if not items:
+        return []
+    eff_quorum = max(1, min(int(quorum), len(items)))
+    t_start = time.monotonic()
+    hard_deadline = t_start + max(1.0, float(hard_timeout_s))
+    quorum_deadline: Optional[float] = None
+
+    task_to_idx: dict[asyncio.Task, int] = {}
+    task_to_key: dict[asyncio.Task, str] = {}
+    results: dict[int, Tuple[str, Any]] = {}
+    valid_count = 0
+
+    for idx, (key, factory) in enumerate(items):
+        task = asyncio.create_task(factory())
+        task_to_idx[task] = idx
+        task_to_key[task] = key
+
+    pending: set[asyncio.Task] = set(task_to_idx.keys())
+    try:
+        while pending:
+            now = time.monotonic()
+            active_deadline = hard_deadline if quorum_deadline is None else min(hard_deadline, quorum_deadline)
+            rem = active_deadline - now
+            if rem <= 0:
+                break
+            done, pending = await asyncio.wait(pending, timeout=rem, return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                break
+            for t in done:
+                idx = task_to_idx[t]
+                key = task_to_key[t]
+                try:
+                    val = t.result()
+                except Exception as e:  # noqa: BLE001
+                    log.warning("proposer %s raised in quorum gather: %s", key, _safe_log(str(e), 140))
+                    val = None
+                results[idx] = (key, val)
+                if is_valid(val):
+                    valid_count += 1
+                    if valid_count >= eff_quorum and quorum_deadline is None:
+                        now2 = time.monotonic()
+                        quorum_deadline = min(hard_deadline, max(t_start + max(0.0, float(min_wait_s)), now2 + max(0.0, float(grace_s))))
+    finally:
+        if pending:
+            stragglers = [task_to_key[t] for t in pending]
+            log.info("quorum cutoff: cancelling %d straggler(s) %s after %.1fs (valid=%d/%d)",
+                     len(pending), stragglers, time.monotonic() - t_start, valid_count, len(items))
+            for t in pending:
+                t.cancel()
+            for t in pending:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await t
+
+    return [results[i] for i in sorted(results)]
 
 
 def _sanitize_for_panel(messages: List[dict]) -> List[dict]:
@@ -265,10 +376,11 @@ def inject_panel_drafts(body: dict, drafts: List[str]) -> dict:
 async def _propose(model_key: str, messages: List[dict]) -> Tuple[str, Optional[str]]:
     """Run one proposer; a failure returns None so a dead upstream is skipped."""
     try:
+        eff_r = config.proposer_reasoning_for(model_key, config.PROPOSER_REASONING)
+        eff_max = config.max_tokens_for(eff_r, config.PROPOSER_MAX_TOKENS)
         text = await providers.complete(
             model_key, messages, config.PROPOSER_TEMPERATURE,
-            config.PROPOSER_MAX_TOKENS,
-            config.proposer_reasoning_for(model_key, config.PROPOSER_REASONING),
+            eff_max, eff_r,
         )
         return model_key, (text or None)
     except Exception as e:  # noqa: BLE001
@@ -283,11 +395,27 @@ async def _run_proposer_layers(
     if not proposers:
         return []
 
+    has_high = any(
+        config.proposer_reasoning_for(p, config.PROPOSER_REASONING).lower() in ("high", "max")
+        for p in proposers
+    )
+    min_wait = float(getattr(config, "PROPOSER_MIN_WAIT_HIGH", 95.0)) if has_high else 0.0
+    quorum = int(getattr(config, "PROPOSER_QUORUM", 2))
+    grace_s = float(getattr(config, "PROPOSER_GRACE_SECONDS", 25.0))
+    hard_to = float(getattr(config, "PROPOSER_TIMEOUT", 140.0))
+
     current_inputs = messages
     proposals: List[str] = []
     for layer in range(max(1, config.LAYERS)):
-        results = await asyncio.gather(*[_propose(k, current_inputs) for k in proposers])
-        proposals = [text for _, text in results if text]
+        gathered = await gather_proposers_with_quorum(
+            [(k, (lambda mk=k, inp=current_inputs: _propose(mk, inp))) for k in proposers],
+            is_valid=lambda v: bool(isinstance(v, tuple) and len(v) == 2 and v[1]),
+            quorum=quorum,
+            grace_s=grace_s,
+            min_wait_s=min_wait,
+            hard_timeout_s=hard_to,
+        )
+        proposals = [res[1] for _, res in gathered if isinstance(res, tuple) and res[1]]
         log.info("layer %d/%d: %d/%d proposers responded", layer + 1, config.LAYERS, len(proposals), len(proposers))
         if not proposals:
             break
@@ -297,33 +425,89 @@ async def _run_proposer_layers(
 
 
 async def run_moa(messages: List[dict]) -> str:
-    """Non-streaming: classifies prompt style (via Jev in auto mode) and returns the synthesized answer."""
+    """Non-streaming: classifies prompt style (via Jev in auto mode), runs quorum proposers,
+    synthesizes, and optionally runs public-sample verify-and-repair when EXEC_VERIFY=1."""
     style = await classify_prompt_style(messages)
     proposals = await _run_proposer_layers(messages, prompt_style=style)
+    agg_r = config.reasoning_for(config.AGGREGATOR, config.AGGREGATOR_REASONING)
+    agg_max = config.max_tokens_for(agg_r, config.AGGREGATOR_MAX_TOKENS)
     if not proposals:
         log.warning("all proposers failed; falling back to a direct aggregator call")
         return await providers.complete(
-            config.AGGREGATOR, messages, config.AGGREGATOR_TEMPERATURE,
-            config.AGGREGATOR_MAX_TOKENS,
-            config.reasoning_for(config.AGGREGATOR, config.AGGREGATOR_REASONING),
+            config.AGGREGATOR, messages, config.AGGREGATOR_TEMPERATURE, agg_max, agg_r,
         )
-    agg_messages = build_aggregation_messages(messages, proposals, prompt_style=style)
-    return await providers.complete(
-        config.AGGREGATOR, agg_messages, config.AGGREGATOR_TEMPERATURE,
-        config.AGGREGATOR_MAX_TOKENS,
-        config.reasoning_for(config.AGGREGATOR, config.AGGREGATOR_REASONING),
+
+    sample_notes: Optional[List[str]] = None
+    best_verified_draft: Optional[Tuple[Any, str]] = None
+    prompt_text = "\n\n".join(
+        _message_text(m.get("content")) for m in messages if m.get("role") in ("system", "user")
     )
+    use_verify = bool(getattr(config, "EXEC_VERIFY", False)) and style == "code"
+    if use_verify:
+        import code_verify
+        verifs = await asyncio.gather(
+            *[asyncio.to_thread(code_verify.verify_candidate_on_samples, p, prompt_text) for p in proposals]
+        )
+        paired = list(zip(proposals, verifs))
+        syntax_ok_paired = [x for x in paired if x[1].syntax_ok]
+        if syntax_ok_paired:
+            paired = syntax_ok_paired
+        paired.sort(key=lambda x: x[1].score_tuple, reverse=True)
+        proposals = [p for p, _ in paired]
+        sample_notes = [v.summary_line() for _, v in paired]
+        best_verified_draft = (paired[0][1], paired[0][0])
+
+    agg_messages = build_aggregation_messages(
+        messages, proposals, prompt_style=style, sample_notes=sample_notes,
+    )
+    try:
+        answer = await providers.complete(
+            config.AGGREGATOR, agg_messages, config.AGGREGATOR_TEMPERATURE, agg_max, agg_r,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("aggregator %s failed (%s); falling back to best proposer draft", config.AGGREGATOR, _safe_log(str(e), 140))
+        return best_verified_draft[1] if best_verified_draft else proposals[0]
+
+    if not answer or not answer.strip():
+        return best_verified_draft[1] if best_verified_draft else proposals[0]
+
+    if use_verify:
+        import code_verify
+        agg_v = await asyncio.to_thread(code_verify.verify_candidate_on_samples, answer, prompt_text)
+        repair_rounds = max(0, int(getattr(config, "EXEC_REPAIR_ROUNDS", 1)))
+        cur_ans, cur_v = answer, agg_v
+        for _ in range(repair_rounds):
+            if cur_v.all_passed:
+                break
+            ref = best_verified_draft[1] if (best_verified_draft and best_verified_draft[0].score_tuple > cur_v.score_tuple) else None
+            rep_msgs = build_repair_messages(messages, cur_ans, cur_v.summary_line(), reference_draft=ref)
+            try:
+                repaired = await providers.complete(
+                    config.AGGREGATOR, rep_msgs, config.AGGREGATOR_TEMPERATURE, agg_max, agg_r,
+                )
+            except Exception:  # noqa: BLE001
+                break
+            if not repaired or not repaired.strip():
+                break
+            rep_v = await asyncio.to_thread(code_verify.verify_candidate_on_samples, repaired, prompt_text)
+            if rep_v.score_tuple >= cur_v.score_tuple:
+                cur_ans, cur_v = repaired, rep_v
+        if best_verified_draft and best_verified_draft[0].score_tuple > cur_v.score_tuple:
+            return best_verified_draft[1]
+        return cur_ans
+
+    return answer
 
 
 async def run_moa_stream(messages: List[dict]) -> AsyncIterator[str]:
-    """Streaming: classifies prompt style (via Jev in auto mode), runs proposers, then streams aggregator."""
+    """Streaming: classifies prompt style (via Jev in auto mode), runs quorum proposers, then streams aggregator."""
     style = await classify_prompt_style(messages)
     proposals = await _run_proposer_layers(messages, prompt_style=style)
     agg_messages = build_aggregation_messages(messages, proposals, prompt_style=style) if proposals else messages
+    agg_r = config.reasoning_for(config.AGGREGATOR, config.AGGREGATOR_REASONING)
+    agg_max = config.max_tokens_for(agg_r, config.AGGREGATOR_MAX_TOKENS)
     async for delta in providers.stream(
-        config.AGGREGATOR, agg_messages, config.AGGREGATOR_TEMPERATURE,
-        config.AGGREGATOR_MAX_TOKENS,
-        config.reasoning_for(config.AGGREGATOR, config.AGGREGATOR_REASONING),
+        config.AGGREGATOR, agg_messages, config.AGGREGATOR_TEMPERATURE, agg_max, agg_r,
     ):
         yield delta
 

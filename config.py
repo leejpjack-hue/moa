@@ -29,9 +29,20 @@ AGGREGATOR_TEMPERATURE = float(os.getenv("MOA_AGGREGATOR_TEMP", "0.3"))
 # their whole token budget on hidden thinking and returning an empty draft.)
 # 1M is the *context* window; 131072 (128K) is the max *output* these APIs accept.
 PROPOSER_MAX_TOKENS = int(os.getenv("MOA_PROPOSER_MAX_TOKENS", "16384"))
-AGGREGATOR_MAX_TOKENS = int(os.getenv("MOA_AGGREGATOR_MAX_TOKENS", "16384"))
+PROPOSER_HIGH_MAX_TOKENS = int(os.getenv("MOA_PROPOSER_HIGH_MAX_TOKENS", "32768"))
+AGGREGATOR_MAX_TOKENS = int(os.getenv("MOA_AGGREGATOR_MAX_TOKENS", "24576"))
 PROPOSER_REASONING = os.getenv("MOA_PROPOSER_REASONING", "minimal")   # think OFF by default
 AGGREGATOR_REASONING = os.getenv("MOA_AGGREGATOR_REASONING", "medium")
+# Quorum & straggler cutoff for parallel proposer layers (prevents one hung model
+# from stalling the whole MoA until timeout).
+PROPOSER_QUORUM = int(os.getenv("MOA_PROPOSER_QUORUM", "2"))
+PROPOSER_GRACE_SECONDS = float(os.getenv("MOA_PROPOSER_GRACE_SECONDS", "25"))
+PROPOSER_MIN_WAIT_HIGH = float(os.getenv("MOA_PROPOSER_MIN_WAIT_HIGH", "95"))
+PROPOSER_TIMEOUT = float(os.getenv("MOA_PROPOSER_TIMEOUT", "140"))
+# Execution-guided sample verification + verify-and-repair (opt-in on server for safety;
+# enabled explicitly on coding benchmark designs).
+EXEC_VERIFY = os.getenv("MOA_EXEC_VERIFY", "0").strip().lower() in ("1", "true", "yes", "on")
+EXEC_REPAIR_ROUNDS = int(os.getenv("MOA_EXEC_REPAIR_ROUNDS", "1"))
 # Per-proposer reasoning overrides (format: "model_key:effort,model_key:effort").
 # DeepSeek V4.1 Flash 1214 excels with high reasoning (+25% over minimal) while
 # keeping gpt-6-luna and glm-5.3-flash-go fast at minimal (9/11 = 81.8% on hardest suite).
@@ -115,6 +126,15 @@ def proposer_reasoning_for(model_key: str, fallback: str = "") -> str:
     if model_key in PROPOSER_REASONING_OVERRIDES:
         return PROPOSER_REASONING_OVERRIDES[model_key]
     return fallback or PROPOSER_REASONING
+
+
+def max_tokens_for(reasoning: str | None, base_max: int) -> int:
+    """Ensure high/max reasoning models get >= PROPOSER_HIGH_MAX_TOKENS (32K) so hidden
+    chain-of-thought cannot starve final code output."""
+    r = (reasoning or "").strip().lower()
+    if r in ("high", "max"):
+        return max(int(base_max), PROPOSER_HIGH_MAX_TOKENS)
+    return int(base_max)
 
 SUMMARY_SYSTEM = (
     "Summarize the user's current task/request in 100 words or fewer. Capture the "
@@ -294,6 +314,14 @@ CODE_REFINE_SYSTEM_PROMPT = (
     "You are a senior engineer. Given the task, an initial solution, and a code review, "
     "produce the final corrected solution. Ignore false positives in the review, fix all real "
     "bugs, and output ONLY the final runnable code inside a single fenced ```python code block."
+)
+
+CODE_REPAIR_SYSTEM_PROMPT = (
+    "You are a senior competitive programmer and software engineer. Your synthesized Python "
+    "solution failed public sample execution checks (wrong output, runtime error, or syntax error). "
+    "Diagnose the exact root cause from the sample failure trace, fix the algorithm or edge case, "
+    "and output ONLY the complete corrected runnable Python code inside a single fenced ```python "
+    "code block (no prose, no headings, no apologies)."
 )
 
 # Synthesis prompt selector for production proxy & MOA orchestration:

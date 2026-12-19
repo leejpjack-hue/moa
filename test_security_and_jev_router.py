@@ -420,4 +420,115 @@ def test_upgraded_ds1214_and_jev116_production_defaults():
     assert config.proposer_reasoning_for("deepseek-v4.1-flash") == "high"
     assert config.proposer_reasoning_for("gpt-6-luna") == "minimal"
     assert config.proposer_reasoning_for("glm-5.3-flash-go") == "minimal"
+    assert config.max_tokens_for("high", 16384) == 32768
+    assert config.max_tokens_for("max", 12288) == 32768
+    assert config.max_tokens_for("minimal", 16384) == 16384
+
+
+# ---------------------------------------------------------------------------
+# 7. Upgrades #1, #2, #3: Execution-Guided MoA, 32K high budget, Quorum cutoff
+# ---------------------------------------------------------------------------
+def test_code_verify_parses_and_checks_stdin_and_leetcode_samples():
+    import code_verify
+
+    stdin_prompt = (
+        "Add two numbers.\n\nSample Input 1\n2 3\n\nSample Output 1\n5\n\n"
+        "Sample Input 2\n10 20\n\nSample Output 2\n30\n"
+    )
+    samples, multi = code_verify.extract_public_samples(stdin_prompt)
+    assert len(samples) == 2 and samples[0].kind == "stdin" and multi is False
+
+    good = "```python\na, b = map(int, input().split())\nprint(a + b)\n```"
+    bad = "```python\na, b = map(int, input().split())\nprint(a - b)\n```"
+    vg = code_verify.verify_candidate_on_samples(good, stdin_prompt)
+    vb = code_verify.verify_candidate_on_samples(bad, stdin_prompt)
+    assert vg.all_passed is True and vg.samples_passed == 2
+    assert vb.all_passed is False and vb.samples_passed == 0
+    assert vg.score_tuple > vb.score_tuple
+
+    lc_prompt = (
+        "Example 1:\nInput: nums = [1, 2, 3], k = 2\nOutput: 6\n\n"
+        "```python\nclass Solution:\n    def total(self, nums: List[int], k: int) -> int:\n```"
+    )
+    lc_s, lc_multi = code_verify.extract_public_samples(lc_prompt)
+    assert len(lc_s) == 1 and lc_s[0].kind == "leetcode" and lc_multi is False
+    lc_good = "```python\nclass Solution:\n    def total(self, nums, k):\n        return sum(nums)\n```"
+    vlc = code_verify.verify_candidate_on_samples(lc_good, lc_prompt)
+    assert vlc.all_passed is True and vlc.samples_passed == 1
+
+
+def test_quorum_cancels_hung_straggler_after_grace():
+    cancelled = []
+
+    async def fast(val):
+        await asyncio.sleep(0.01)
+        return val
+
+    async def hung():
+        try:
+            await asyncio.sleep(30)
+            return "too-late"
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    async def run():
+        return await moa.gather_proposers_with_quorum(
+            [("m1", lambda: fast("a")), ("m2", lambda: fast("b")), ("m3", hung)],
+            is_valid=lambda v: bool(v),
+            quorum=2,
+            grace_s=0.05,
+            min_wait_s=0.0,
+            hard_timeout_s=5.0,
+        )
+
+    out = asyncio.run(run())
+    assert [k for k, _ in out] == ["m1", "m2"]
+    assert cancelled == [True]
+
+
+def test_exec_guided_jev_filters_sample_failing_draft_and_repair_reverts_regression(monkeypatch):
+    stdin_prompt = "Add two numbers.\n\nSample Input 1\n2 3\n\nSample Output 1\n5\n"
+    msgs = [{"role": "user", "content": stdin_prompt}]
+    good_code = "```python\na, b = map(int, input().split())\nprint(a + b)\n```"
+    bad_code = "```python\na, b = map(int, input().split())\nprint(a * b)\n```"
+
+    # 1. exec-jev116-select filters out bad_code so Jev never picks a sample-failing draft
+    async def fake_complete_sel(model_key, _msgs, _temp, max_tok, reasoning=None):
+        if model_key == "deepseek-v4.1-flash":
+            assert max_tok == 32768  # Upgrade #2 verified!
+            return good_code
+        return bad_code
+
+    async def fake_jev_always_zero(_state, _q, _m=None):
+        return {"model": "jev-1.16.0", "answers": {"best_candidate": {"choice": "cand_0"}}}
+
+    monkeypatch.setattr(providers, "complete", fake_complete_sel)
+    monkeypatch.setattr(providers, "jev_systemone", fake_jev_always_zero)
+
+    spec_sel = moa_designs.resolve_design("design:exec-jev116-select")
+    ans, meta = asyncio.run(moa_designs.run_single_turn_design(spec_sel, msgs))
+    assert ans == good_code
+    assert meta["exec_filtered_pool"] == ["deepseek-v4.1-flash"]
+
+    # 2. exec-opt1-moa detects aggregator regression, runs repair, and reverts to passing proposer if repair fails
+    calls = []
+
+    async def fake_complete_moa(model_key, m_list, _temp, _max_tok, reasoning=None):
+        calls.append((model_key, reasoning, len(m_list)))
+        # Aggregator calls have candidate/previous_solution in last user message
+        last = str(m_list[-1].get("content") or "")
+        if "<candidate" in last or "<previous_solution>" in last:
+            return bad_code  # simulates broken aggregation + broken repair!
+        if model_key == "deepseek-v4.1-flash":
+            return good_code
+        return bad_code
+
+    monkeypatch.setattr(providers, "complete", fake_complete_moa)
+    spec_moa = moa_designs.resolve_design("design:exec-opt1-moa")
+    out2, meta2 = asyncio.run(moa_designs.run_single_turn_design(spec_moa, msgs))
+    assert out2 == good_code
+    assert meta2["repairs_attempted"] == 1
+    assert meta2.get("agg_reverted_to_best_proposer") is True
+
 

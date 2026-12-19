@@ -77,7 +77,9 @@ MOA_PANEL_OTHERS=glm-5.3-flash-go,gpt-6-luna
 ### Key Efficiency & Accuracy Knobs
 - **TypeSafe Jev auto prompt router (`MOA_PROMPT_STYLE=auto`):** Uses a cheap non-generative TypeSafe Jev `Choice` call (`JEV_PROMPT_STYLE_QUESTIONS`, cached in LRU `_PROMPT_STYLE_CACHE`, with an analytical-first heuristic fallback if Jev is offline) to pick `CODE_AGGREGATOR_SYSTEM_PROMPT` for coding/algorithm tasks and `AGGREGATOR_SYSTEM_PROMPT` for security audits, code reviews, trade-off tables, and explanations. Override with `code` or `essay` anytime, or run `design:classic-auto`.
 - **Conversation summary cache (`MOA_SUMMARY_CACHE_SIZE=256`):** `summarize_request()` caches per `(session_scope, summarizer_model, system + user prompts)`, avoiding repeated summarizer calls across agent tool turns while isolating sessions and invalidating automatically on new user follow-ups.
-- **Reasoning-effort asymmetry (Fusion-style):** Keep `MOA_PROPOSER_REASONING=minimal` (fast, cheap drafts) and `MOA_AGGREGATOR_REASONING=medium` (focused synthesis). On MiniMax Anthropic extended thinking, `providers.py` reserves at least 4,096 output tokens so hidden reasoning cannot starve code output.
+- **Reasoning-effort asymmetry & `32K` thinking budget:** Keep `MOA_PROPOSER_REASONING=minimal` for fast drafters and `MOA_PROPOSER_REASONING_OVERRIDES` (`deepseek-v4.1-flash:high`) for DeepSeek V4.1 Flash 1214. `config.max_tokens_for()` automatically raises `high`/`max` reasoning models to `MOA_PROPOSER_HIGH_MAX_TOKENS=32768` so hidden chain-of-thought cannot starve code output (and reserves ≥4,096 output tokens on MiniMax Anthropic extended thinking).
+- **Proposer quorum & straggler cutoff:** `moa.gather_proposers_with_quorum()` cancels hung stragglers once `MOA_PROPOSER_QUORUM=2` valid drafts arrive (respecting `MOA_PROPOSER_MIN_WAIT_HIGH=95s` + `MOA_PROPOSER_GRACE_SECONDS=25s`), with automatic fallback to the best proposer draft if the aggregator times out or returns empty — cutting mean hard-task latency by **−24.5%**.
+- **Execution-guided MoA (`code_verify.py`, opt-in `MOA_EXEC_VERIFY=1` / `design:exec-*`):** Parses public prompt samples (AtCoder stdin/stdout & LeetCode `class Solution` examples, strictly blind to hidden tests), executes drafts in the isolated subprocess sandbox, filters sample-failing candidates before **Jev 1.16.0** votes, runs targeted verify-and-repair on aggregated output, and reverts any regression to the best sample-passing proposer draft.
 
 ---
 
@@ -170,7 +172,8 @@ Evaluates whether MoA **increases or decreases** programming ability with object
 
 | Suite | Winning Design | Pass@1 | Δ vs. Best Single | Key Takeaway |
 |---|---|---:|---:|---|
-| **Hardest 11 (8 LCB HARD + 3 ARC Div 1)** | `new:opt1-moa-ds1214-hi` | **81.8%** (9/11) | **+9.1%** vs `ds-v4.1-flash-1214@high` (8/11), **+27.3%** vs `gpt-6-luna` (6/11) | DS-1214 solo jumped +62.5% over old DS-Pro (6/8 vs 1/8); `jev-1.16.0` beat `jev-1.14.0` by **+18.2%** (`8/11` vs `6/11`) |
+| **Hardest 11 — v2 Exec-Guided (8 LCB HARD + 3 ARC Div 1)** | `v2:exec-opt1-moa` & `v2:exec-jev116-top2-gpt6` | **100.0%** (11/11 true; 9/11 stock LCB*) | **+9.1%** vs `ds-1214@high-32k` (10/11), **−24.5% lat & −7.8% OC tok** vs v1 | Upgrades #1/#2/#3 fixed `3733` Jev pick, `arc192_b` 260s timeout & `arc190_a` regression |
+| **Hardest 11 — v1 (8 LCB HARD + 3 ARC Div 1)** | `new:opt1-moa-ds1214-hi` | **81.8%** (9/11) | **+9.1%** vs `ds-v4.1-flash-1214@high` (8/11), **+27.3%** vs `gpt-6-luna` (6/11) | DS-1214 solo jumped +62.5% over old DS-Pro (6/8 vs 1/8); `jev-1.16.0` beat `jev-1.14.0` by **+18.2%** (`8/11` vs `6/11`) |
 | **5-Level Ladder (L1–L4 Algos)** (12) | Option 1 MoA & Gemini 4 Neon | **100.0%** (12/12) | **+8.3%** vs `gpt-6-luna` (11/12), **+25.0%** vs `qwen4-max` (9/12) | Option 1 MoA solved ARC Div 1 `arc196_c` where both single models failed |
 | **Server Security Audit** (20 areas) | Option 1 MoA (`essay`) | **78%** (15.5/20, 0 FP) | **+35%** vs `gpt-6-luna` single (43%, 8.5/20) | MoA nearly doubled verified findings over single model while filtering proposer noise |
 | **LiveCodeBench v6 HARD** (8) | `hard:classic-code-gpt6` | **75.0%** (6/8) | **+12.5%** vs `qwen4-max` (62.5%), **+25.0%** vs `gpt-6-luna` (50.0%) | Solved `abc397_g` (0/5 singles solved); `classic-essay` dropped to **50.0%** (-25%) |
@@ -231,7 +234,7 @@ For quick LLM-judged comparisons across `questions.jsonl`:
 
 ## Testing & Project Structure
 
-Run the full unit, security & calibration test suite (118 tests, zero network calls):
+Run the full unit, security & calibration test suite (122 tests, zero network calls):
 
 ```bash
 .venv/bin/pytest -q test_diffgate.py test_code_bench.py test_security_and_jev_router.py
@@ -243,14 +246,15 @@ Run the full unit, security & calibration test suite (118 tests, zero network ca
 | `moa.py` | Core MoA orchestration (`run_moa`, `m3judge`, `diffgate`, cached `summarize_request`) |
 | `providers.py` | Protocol-aware model registry, `x-opencode-session` routing, OpenCode Go policy guard, usage telemetry |
 | `config.py` | Production recipe, prompt styles (`code`/`essay`/`auto`), Jev & `diffgate` configuration |
-| `moa_designs.py` | Modular single-turn & agentic MoA design registry + disk-backed proposer `DraftCache` |
+| `moa_designs.py` | Modular single-turn & agentic MoA design registry (`exec-opt1-moa`, `exec-jev116-*`, `classic-auto`) + 0600 bounded `DraftCache` |
+| `code_verify.py` | Public-sample extractor & sandboxed execution verifier for Execution-Guided MoA verify-and-repair |
 | `code_bench.py` | Execution-verified programming benchmark CLI (Track A, Track B, compare, HTML report) |
 | `benchmarks/` | Isolated subprocess evaluators (`sandbox.py`), official dataset loaders (`datasets.py`), 12 multi-file agentic tasks & runner |
 | `scripts/render_html_report.py` / `render_ladder_html.py` | Generates self-contained editorial HTML infographics (`results/report.html`, `results/ladder_report.html`) |
-| `scripts/run_ladder.py` / `run_security_audit.py` / `run_new_ds_jev_hard.py` | Reproducible 5-level ladder, security audit & DS-1214/Jev-1.16 hardest-suite harnesses |
+| `scripts/run_ladder.py` / `run_security_audit.py` / `run_new_ds_jev_hard.py` / `retest_exec_moa_hard.py` | Reproducible 5-level ladder, security audit, DS-1214/Jev-1.16 & v2 Exec-MoA benchmark harnesses |
 | `scripts/run_external_bench.sh` | Command generator for EvalPlus, BigCodeBench, Aider, Inspect AI, and mini-SWE-agent |
 | `scripts/run_qwen4_lite_cpu.sh` | Starts local CPU `llama-server` for `qwen4-35b-a3b-lite` |
 | `examples/` | Custom design templates (`custom_designs.json`) and full benchmark matrix (`live_experiment.json`) |
 | `bench.py` / `questions.jsonl` | General-QA LLM-judge combination benchmark |
-| `test_diffgate.py` / `test_code_bench.py` / `test_security_and_jev_router.py` | Automated test suite (118 tests) |
+| `test_diffgate.py` / `test_code_bench.py` / `test_security_and_jev_router.py` | Automated test suite (122 tests) |
 | `.env.example` | Environment template (copy to `.env`; `.env`, `.bench_cache/`, and `results/` are gitignored) |
