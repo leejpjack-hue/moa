@@ -560,3 +560,53 @@ def test_html_report_generator_renders_valid_editorial_html(tmp_path):
     assert "75.0%" in text
     assert "61 ok / 37 rej" in text
 
+
+def test_code_verify_eof_stdin_and_assert_samples_with_dataclass():
+    import code_verify
+
+    # EOF stdin sample with no trailing newline after Sample Output 1
+    prompt_eof = "Problem\nSample Input 1\n3\n\nSample Output 1\n6"
+    samples, multi = code_verify.extract_public_samples(prompt_eof)
+    assert len(samples) == 1 and not multi
+    assert samples[0].expected_output == "6"
+
+    # Assert-style public examples with Python comments (# ...) + future annotations + dataclass
+    prompt_fn = (
+        "Implement `Box`.\n\n"
+        "### Public Examples\n"
+        "```python\n"
+        "# comment with hash inside code fence must not truncate section\n"
+        "assert Box(3).double() == 6\n"
+        "```\n"
+    )
+    cand = (
+        "```python\n"
+        "from __future__ import annotations\n"
+        "from dataclasses import dataclass\n"
+        "@dataclass\n"
+        "class Box:\n"
+        "    x: int\n"
+        "    def double(self) -> int: return self.x * 2\n"
+        "```\n"
+    )
+    sv = code_verify.verify_candidate_on_samples(cand, prompt_fn)
+    assert sv.all_passed and sv.samples_total == 1 and sv.samples_passed == 1
+
+
+def test_extreme_functions_canonical_solutions_and_import_guard():
+    import code_verify
+    from benchmarks.extreme_functions import EXTREME_FUNCTION_TASKS, evaluate_extreme_function
+
+    assert len(EXTREME_FUNCTION_TASKS) == 4
+    for task in EXTREME_FUNCTION_TASKS:
+        wrapped = f"```python\n{task.canonical_solution}\n```"
+        sv = code_verify.verify_candidate_on_samples(wrapped, task.prompt)
+        assert sv.all_passed, f"{task.task_id} failed public example: {sv.summary_line()}"
+        res = evaluate_extreme_function(task, wrapped)
+        assert res["passed"], f"{task.task_id} failed hidden stress tests: {res['detail']}"
+
+    regex_task = next(t for t in EXTREME_FUNCTION_TASKS if t.task_id == "fn:linear_regex_vm")
+    cheat = evaluate_extreme_function(regex_task, "```python\nimport re\ndef regex_search(p, t): return None\n```")
+    assert not cheat["passed"] and "forbidden_import" in str(cheat["detail"])
+
+

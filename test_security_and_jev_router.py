@@ -498,6 +498,8 @@ def test_exec_guided_jev_filters_sample_failing_draft_and_repair_reverts_regress
         if model_key == "deepseek-v4.1-flash":
             assert max_tok == 32768  # Upgrade #2 verified!
             return good_code
+        if model_key == "minimax-m4-oai":
+            assert max_tok == 24576  # per_model_max_tokens verified!
         return bad_code
 
     async def fake_jev_always_zero(_state, _q, _m=None):
@@ -507,6 +509,8 @@ def test_exec_guided_jev_filters_sample_failing_draft_and_repair_reverts_regress
     monkeypatch.setattr(providers, "jev_systemone", fake_jev_always_zero)
 
     spec_sel = moa_designs.resolve_design("design:exec-jev116-select")
+    assert "minimax-m4-oai" in spec_sel.params["proposers"]
+    assert "qwen4-max" not in spec_sel.params["proposers"]
     ans, meta = asyncio.run(moa_designs.run_single_turn_design(spec_sel, msgs))
     assert ans == good_code
     assert meta["exec_filtered_pool"] == ["deepseek-v4.1-flash"]

@@ -27,13 +27,14 @@ _MULTI_ANSWER_RE = re.compile(
 
 @dataclasses.dataclass
 class PublicSample:
-    kind: str  # "stdin" | "leetcode"
+    kind: str  # "stdin" | "leetcode" | "assert"
     label: str
     stdin_input: str = ""
     expected_output: str = ""
     method_name: str = ""
     kwargs: Dict[str, Any] = dataclasses.field(default_factory=dict)
     expected_val: Any = None
+    assert_code: str = ""
 
 
 @dataclasses.dataclass
@@ -85,9 +86,9 @@ def _is_multi_answer_prompt(prompt: str) -> bool:
 
 def _extract_stdin_samples(prompt: str) -> List[PublicSample]:
     """Parse AtCoder / Codeforces style `Sample Input k` / `Sample Output k` blocks."""
-    # Match Sample Input N ... Sample Output N ... until next Sample Input / Constraints / prose
+    # Match Sample Input N ... Sample Output N ... until next Sample Input / Constraints / Notes / EOF
     pattern = re.compile(
-        r"Sample Input\s*(\d+)\s*\n(.*?)\n\s*Sample Output\s*\1\s*\n(.*?)(?=\n\s*(?:Sample Input\s*\d+|Constraints|Notes?|Write a complete|$))",
+        r"Sample Input\s*(\d+)\s*\n(.*?)\n\s*Sample Output\s*\1\s*\n(.*?)(?=\n\s*(?:Sample Input\s*\d+|Constraints|Notes?|Write a complete)|\Z)",
         re.DOTALL,
     )
     samples: List[PublicSample] = []
@@ -213,6 +214,38 @@ def _extract_leetcode_samples(prompt: str) -> List[PublicSample]:
     return samples
 
 
+def _extract_assert_samples(prompt: str) -> List[PublicSample]:
+    """Parse fenced Python `assert` example blocks after a `Public Examples` / `Examples` heading."""
+    hdr_re = re.compile(r"(?:^|\n)#{1,4}\s*(?:Public\s+)?Examples?\b[^\n]*\n", re.IGNORECASE)
+    fence_re = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+    text = prompt.replace("\r\n", "\n")
+    samples: List[PublicSample] = []
+    idx = 0
+    for hm in hdr_re.finditer(text):
+        tail = text[hm.end():]
+        # Scan fenced code blocks until the next markdown heading OUTSIDE a fence
+        pos = 0
+        for fm in fence_re.finditer(tail):
+            gap = tail[pos:fm.start()]
+            if re.search(r"(?:^|\n)#{1,4}\s+\S", gap):
+                break
+            pos = fm.end()
+            block = fm.group(1).strip()
+            if not block or "assert " not in block:
+                continue
+            try:
+                ast.parse(block)
+            except SyntaxError:
+                continue
+            idx += 1
+            samples.append(PublicSample(
+                kind="assert",
+                label=f"Public Example {idx}",
+                assert_code=block,
+            ))
+    return samples
+
+
 def extract_public_samples(prompt: str) -> Tuple[List[PublicSample], bool]:
     """Extract public sample test cases directly from prompt text. Returns (samples, is_multi_answer)."""
     multi = _is_multi_answer_prompt(prompt)
@@ -223,23 +256,43 @@ def extract_public_samples(prompt: str) -> Tuple[List[PublicSample], bool]:
             multi = False
         return lc, multi
     stdin_s = _extract_stdin_samples(prompt)
-    if stdin_s and all(s.expected_output.strip().lower() in ("yes", "no") for s in stdin_s):
-        multi = False
-    return stdin_s, multi
+    if stdin_s:
+        if all(s.expected_output.strip().lower() in ("yes", "no") for s in stdin_s):
+            multi = False
+        return stdin_s, multi
+    assert_s = _extract_assert_samples(prompt)
+    if assert_s:
+        return assert_s, False
+    return [], multi
 
 
 _LC_SAMPLE_DRIVER = r"""
-import json, sys, typing
+import json, sys, types, typing
 from typing import *
 import collections, heapq, bisect, math, itertools, functools
 
 cfg = json.loads(sys.stdin.read())
-ns = {"__name__": "__main__"}
+mod = types.ModuleType("__candidate__")
+sys.modules["__candidate__"] = mod
+ns = mod.__dict__
 exec(compile(cfg["code"], "<candidate>", "exec"), ns)
 sol = ns["Solution"]()
 fn = getattr(sol, cfg["method"])
 res = fn(**cfg["kwargs"])
 print(json.dumps({"ok": True, "result": res}, default=repr))
+"""
+
+
+_ASSERT_SAMPLE_DRIVER = r"""
+import json, sys, types
+
+cfg = json.loads(sys.stdin.read())
+mod = types.ModuleType("__candidate__")
+sys.modules["__candidate__"] = mod
+ns = mod.__dict__
+exec(compile(cfg["code"], "<candidate>", "exec"), ns)
+exec(compile(cfg["assert_code"], "<public_example>", "exec"), ns)
+print(json.dumps({"ok": True}))
 """
 
 
@@ -310,6 +363,23 @@ def verify_candidate_on_samples(
                         details.append(f"{smp.label}: alternate valid-cost output (got {got_s!r} vs sample {exp_s!r})")
                 else:
                     details.append(f"{smp.label}: FAIL (got {got_s!r}, expected {exp_s!r})")
+        elif smp.kind == "assert":
+            payload = json.dumps({
+                "code": code,
+                "assert_code": smp.assert_code,
+            })
+            rc, out, err, timed_out = sandbox.run_python_script(
+                _ASSERT_SAMPLE_DRIVER, stdin_data=payload, timeout=per_sample_timeout,
+            )
+            if timed_out:
+                details.append(f"{smp.label}: TIMEOUT (>{per_sample_timeout:.0f}s)")
+                continue
+            if rc != 0:
+                last = (err.strip().splitlines() or ["assertion_failed"])[-1][:120]
+                details.append(f"{smp.label}: FAIL ({last})")
+                continue
+            ran_ok += 1
+            passed += 1
         else:
             payload = json.dumps({
                 "code": code,

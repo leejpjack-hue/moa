@@ -516,6 +516,7 @@ async def run_single_turn_design(
                     exec_verify = False
 
             per_model_r = p.get("per_model_reasoning") or {}
+            per_model_mt = p.get("per_model_max_tokens") or {}
             has_high = any((per_model_r.get(m, p_reason) or "").lower() in ("high", "max") for m in proposers)
             min_wait_s = float(p.get("quorum_min_wait_s", config.PROPOSER_MIN_WAIT_HIGH if has_high else 0.0))
             hard_to_s = float(p.get("proposer_timeout_s", float(os.getenv("MOA_BENCH_CALL_TIMEOUT", str(config.PROPOSER_TIMEOUT)))))
@@ -527,7 +528,8 @@ async def run_single_turn_design(
                     try:
                         use_cache = cache if l_idx == 0 else None
                         mr = per_model_r.get(m, p_reason)
-                        txt, hit = await _complete_cached(m, inp_msgs, p_temp, p_max, mr, cache=use_cache)
+                        mmt = int(per_model_mt.get(m, p_max))
+                        txt, hit = await _complete_cached(m, inp_msgs, p_temp, mmt, mr, cache=use_cache)
                         return m, txt, hit
                     except Exception as e:  # noqa: BLE001
                         log.warning("design %s proposer %s failed: %s", spec.name, m, e)
@@ -637,6 +639,7 @@ async def run_single_turn_design(
             exec_verify = bool(p.get("exec_verify", config.EXEC_VERIFY))
             repair_rounds = int(p.get("repair_rounds", config.EXEC_REPAIR_ROUNDS))
             per_model_r = p.get("per_model_reasoning") or {}
+            per_model_mt = p.get("per_model_max_tokens") or {}
             has_high = any((per_model_r.get(m, p_reason) or "").lower() in ("high", "max") for m in proposers)
             use_quorum = bool(p.get("use_quorum", True))
             quorum = int(p.get("quorum", min(len(proposers), max(2, config.PROPOSER_QUORUM))))
@@ -647,7 +650,8 @@ async def run_single_turn_design(
             async def _run_p(m: str):
                 try:
                     r = per_model_r.get(m, p_reason)
-                    txt, hit = await _complete_cached(m, messages, p_temp, p_max, r, cache=cache)
+                    mmt = int(per_model_mt.get(m, p_max))
+                    txt, hit = await _complete_cached(m, messages, p_temp, mmt, r, cache=cache)
                     return m, txt, hit
                 except Exception as e:  # noqa: BLE001
                     log.warning("design %s proposer %s failed: %s", spec.name, m, e)
@@ -1170,14 +1174,17 @@ def build_default_designs() -> Dict[str, DesignSpec]:
         DesignSpec(
             name="exec-jev116-select",
             kind="jev_select",
-            description="Execution-Guided Jev 1.16.0 selector (sample-filtered + 32K high + quorum) over [GPT-6@med, Qwen4@med, GLM-5.3-Flash@med, DS-1214@high]",
+            description="Execution-Guided Jev 1.16.0 selector (sample-filtered + 32K high + quorum) over [GPT-6@med, MiniMax-M4@med, GLM-5.3-Flash@med, DS-1214@high]",
             params={
-                "proposers": ["gpt-6-luna", "qwen4-max", "glm-5.3-flash-go", "deepseek-v4.1-flash"],
+                "proposers": ["gpt-6-luna", "minimax-m4-oai", "glm-5.3-flash-go", "deepseek-v4.1-flash"],
                 "per_model_reasoning": {
                     "gpt-6-luna": "medium",
-                    "qwen4-max": "medium",
+                    "minimax-m4-oai": "medium",
                     "glm-5.3-flash-go": "medium",
                     "deepseek-v4.1-flash": "high",
+                },
+                "per_model_max_tokens": {
+                    "minimax-m4-oai": 24576,
                 },
                 "proposer_temp": 0.2,
                 "proposer_max_tokens": 16384,
@@ -1192,14 +1199,17 @@ def build_default_designs() -> Dict[str, DesignSpec]:
         DesignSpec(
             name="exec-jev116-top2-gpt6",
             kind="jev_top2_agg",
-            description="Execution-Guided Jev 1.16.0 top-2 + GPT-6 verify-and-repair over [GPT-6@med, Qwen4@med, GLM-5.3-Flash@med, DS-1214@high]",
+            description="Execution-Guided Jev 1.16.0 top-2 + GPT-6 verify-and-repair over [GPT-6@med, MiniMax-M4@med, GLM-5.3-Flash@med, DS-1214@high]",
             params={
-                "proposers": ["gpt-6-luna", "qwen4-max", "glm-5.3-flash-go", "deepseek-v4.1-flash"],
+                "proposers": ["gpt-6-luna", "minimax-m4-oai", "glm-5.3-flash-go", "deepseek-v4.1-flash"],
                 "per_model_reasoning": {
                     "gpt-6-luna": "medium",
-                    "qwen4-max": "medium",
+                    "minimax-m4-oai": "medium",
                     "glm-5.3-flash-go": "medium",
                     "deepseek-v4.1-flash": "high",
+                },
+                "per_model_max_tokens": {
+                    "minimax-m4-oai": 24576,
                 },
                 "aggregator": "gpt-6-luna",
                 "proposer_temp": 0.2,
