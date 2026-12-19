@@ -338,6 +338,9 @@ def test_agentic_runner_m3judge_and_diffgate_jev(monkeypatch):
 # ---------------------------------------------------------------------------
 def test_server_named_design_routes_and_policy_rejection(monkeypatch):
     monkeypatch.setattr(config, "PROXY_API_KEY", "")
+    monkeypatch.setattr(config, "ALLOW_INSECURE_NO_AUTH", True)
+    monkeypatch.setattr(config, "EXPOSE_BENCH_DESIGNS", True)
+    server._rate_limiter.reset()
 
     async def fake_complete(model_key, messages, temp, max_tokens, reasoning=None):
         providers.assert_model_allowed(model_key)

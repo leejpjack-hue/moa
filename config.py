@@ -10,10 +10,10 @@ from dotenv import load_dotenv
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
-# --- MOA recipe: benchmark-winning Option 1 (LiveCodeBench HARD + Agentic) ---
+# --- MOA recipe: benchmark-winning Option 1 (DS V4.1 Flash 1214 + Jev 1.16.0) ---
 # Set these to whatever the benchmark (`code_bench.py`) tells you wins.
 # Panel (proposers) + judge (aggregator).
-_raw_proposers = os.getenv("MOA_PROPOSERS", "gpt-6-luna,glm-5.3-flash-go,deepseek-v4-pro")
+_raw_proposers = os.getenv("MOA_PROPOSERS", "gpt-6-luna,glm-5.3-flash-go,deepseek-v4.1-flash")
 PROPOSERS = [p.strip() for p in _raw_proposers.split(",") if p.strip()]
 AGGREGATOR = os.getenv("MOA_AGGREGATOR", "gpt-6-luna")
 
@@ -28,10 +28,35 @@ AGGREGATOR_TEMPERATURE = float(os.getenv("MOA_AGGREGATOR_TEMP", "0.3"))
 # to synthesize. (Disabling panel thinking also avoids reasoning models burning
 # their whole token budget on hidden thinking and returning an empty draft.)
 # 1M is the *context* window; 131072 (128K) is the max *output* these APIs accept.
-PROPOSER_MAX_TOKENS = int(os.getenv("MOA_PROPOSER_MAX_TOKENS", "131072"))
-AGGREGATOR_MAX_TOKENS = int(os.getenv("MOA_AGGREGATOR_MAX_TOKENS", "16384"))
-PROPOSER_REASONING = os.getenv("MOA_PROPOSER_REASONING", "minimal")   # think OFF
+PROPOSER_MAX_TOKENS = int(os.getenv("MOA_PROPOSER_MAX_TOKENS", "16384"))
+PROPOSER_HIGH_MAX_TOKENS = int(os.getenv("MOA_PROPOSER_HIGH_MAX_TOKENS", "32768"))
+AGGREGATOR_MAX_TOKENS = int(os.getenv("MOA_AGGREGATOR_MAX_TOKENS", "24576"))
+PROPOSER_REASONING = os.getenv("MOA_PROPOSER_REASONING", "minimal")   # think OFF by default
 AGGREGATOR_REASONING = os.getenv("MOA_AGGREGATOR_REASONING", "medium")
+# Quorum & straggler cutoff for parallel proposer layers (prevents one hung model
+# from stalling the whole MoA until timeout).
+PROPOSER_QUORUM = int(os.getenv("MOA_PROPOSER_QUORUM", "2"))
+PROPOSER_GRACE_SECONDS = float(os.getenv("MOA_PROPOSER_GRACE_SECONDS", "25"))
+PROPOSER_MIN_WAIT_HIGH = float(os.getenv("MOA_PROPOSER_MIN_WAIT_HIGH", "95"))
+PROPOSER_TIMEOUT = float(os.getenv("MOA_PROPOSER_TIMEOUT", "140"))
+# Execution-guided sample verification + verify-and-repair (opt-in on server for safety;
+# enabled explicitly on coding benchmark designs).
+EXEC_VERIFY = os.getenv("MOA_EXEC_VERIFY", "0").strip().lower() in ("1", "true", "yes", "on")
+EXEC_REPAIR_ROUNDS = int(os.getenv("MOA_EXEC_REPAIR_ROUNDS", "1"))
+# Per-proposer reasoning overrides (format: "model_key:effort,model_key:effort").
+# DeepSeek V4.1 Flash 1214 excels with high reasoning (+25% over minimal) while
+# keeping gpt-6-luna and glm-5.3-flash-go fast at minimal (9/11 = 81.8% on hardest suite).
+_raw_proposer_reasoning = os.getenv(
+    "MOA_PROPOSER_REASONING_OVERRIDES",
+    "deepseek-v4.1-flash:high,deepseek-v4.1-flash-fast:high,glm-5.3-flash-go:minimal,gpt-6-luna:minimal",
+)
+PROPOSER_REASONING_OVERRIDES = {
+    k.strip(): v.strip()
+    for pair in _raw_proposer_reasoning.split(",")
+    if ":" in pair
+    for k, v in [pair.split(":", 1)]
+    if k.strip() and v.strip()
+}
 
 # Tool-turn handling for agentic clients (Hermes sends tools every turn):
 #   "driver"      = Fusion-style (recommended). A cheap driver model (MOA_DRIVER)
@@ -71,9 +96,9 @@ MOA_M3_FALLBACK = os.getenv("MOA_M3_FALLBACK", "minimax-m2.7")
 
 DIFFGATE_DRIVER = os.getenv("DIFFGATE_DRIVER", "minimax-m3.1-flash-oai")
 DIFFGATE_PANEL = [m.strip() for m in os.getenv("DIFFGATE_PANEL", "deepseek-v4.1-flash").split(",") if m.strip()]
-DIFFGATE_JUDGE = os.getenv("DIFFGATE_JUDGE", "glm-5.3-flash")
-DIFFGATE_JUDGE2 = os.getenv("DIFFGATE_JUDGE2", "gemini-4-argon")
-DIFFGATE_DIFFICULTY_MODEL = os.getenv("DIFFGATE_DIFFICULTY_MODEL", "deepseek-v4-flash")
+DIFFGATE_JUDGE = os.getenv("DIFFGATE_JUDGE", "glm-5.3-flash-go")
+DIFFGATE_JUDGE2 = os.getenv("DIFFGATE_JUDGE2", "deepseek-v4.1-flash")
+DIFFGATE_DIFFICULTY_MODEL = os.getenv("DIFFGATE_DIFFICULTY_MODEL", "deepseek-v4.1-flash")
 DIFFGATE_THRESHOLD = int(os.getenv("DIFFGATE_THRESHOLD", "6"))
 DIFFGATE_JUDGE_ROUNDS = int(os.getenv("DIFFGATE_JUDGE_ROUNDS", "2"))
 DIFFGATE_PROPOSE_TIMEOUT = float(os.getenv("DIFFGATE_PROPOSE_TIMEOUT", "240"))
@@ -95,6 +120,22 @@ def reasoning_for(model_key: str, fallback: str = "minimal") -> str:
     """Effort for a logical model key. Named models use their default first."""
     return MODEL_REASONING_DEFAULTS.get(model_key, fallback)
 
+
+def proposer_reasoning_for(model_key: str, fallback: str = "") -> str:
+    """Reasoning effort for a single-turn MoA proposer (honors per-proposer overrides)."""
+    if model_key in PROPOSER_REASONING_OVERRIDES:
+        return PROPOSER_REASONING_OVERRIDES[model_key]
+    return fallback or PROPOSER_REASONING
+
+
+def max_tokens_for(reasoning: str | None, base_max: int) -> int:
+    """Ensure high/max reasoning models get >= PROPOSER_HIGH_MAX_TOKENS (32K) so hidden
+    chain-of-thought cannot starve final code output."""
+    r = (reasoning or "").strip().lower()
+    if r in ("high", "max"):
+        return max(int(base_max), PROPOSER_HIGH_MAX_TOKENS)
+    return int(base_max)
+
 SUMMARY_SYSTEM = (
     "Summarize the user's current task/request in 100 words or fewer. Capture the "
     "goal and key constraints. Output only the summary, no preamble."
@@ -107,7 +148,8 @@ SUMMARY_CACHE_SIZE = int(os.getenv("MOA_SUMMARY_CACHE_SIZE", "256"))
 # https://docs.typesafe.ai/api
 TYPESAFE_API_KEY = os.getenv("TYPESAFE_API_KEY", "")
 TYPESAFE_BASE_URL = os.getenv("TYPESAFE_BASE_URL", "https://api.typesafe.ai").rstrip("/")
-JEV_MODEL = os.getenv("JEV_MODEL", "jev-latest")
+# Pin jev-1.16.0 (24-mo LTSafe, 50% cheaper, +18.2% on hard selection vs jev-1.14.0).
+JEV_MODEL = os.getenv("JEV_MODEL", "jev-1.16.0")
 # Approve when P(sound next step) is at least this. The question's criteria already
 # count uncertain cases as yes, so 0.5 rejects only a genuine no.
 JEV_APPROVE_MIN = float(os.getenv("JEV_APPROVE_MIN", "0.5"))
@@ -176,11 +218,38 @@ PANEL_TOOL_HINT = (
     "if the task needs one, otherwise write the final answer. Never mention these drafts."
 )
 
-# --- Proxy -------------------------------------------------------------------
+# --- Proxy & Security Defaults -----------------------------------------------
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 VIRTUAL_MODEL_NAME = os.getenv("MOA_MODEL_NAME", "moa-best")
-PROXY_API_KEY = os.getenv("PROXY_API_KEY", "")  # empty => proxy auth disabled
-HOST = os.getenv("HOST", "0.0.0.0")
+PROXY_API_KEY = os.getenv("PROXY_API_KEY", "")
+# Secure-by-default: bind loopback only; refuse unauthenticated requests unless explicitly opted in.
+HOST = os.getenv("HOST", "127.0.0.1")
 PORT = int(os.getenv("PORT", "8000"))
+ALLOW_INSECURE_NO_AUTH = _env_bool("MOA_ALLOW_INSECURE_NO_AUTH", False)
+# Virtual benchmark routes (baseline:*, design:*, agent:*) are opt-in in production.
+EXPOSE_BENCH_DESIGNS = _env_bool("MOA_EXPOSE_BENCH_DESIGNS", False)
+# FastAPI /docs, /redoc, /openapi.json disabled by default in production.
+EXPOSE_API_DOCS = _env_bool("MOA_EXPOSE_API_DOCS", False)
+# Do not log raw user prompt excerpts, tool arguments, or judge bodies by default.
+LOG_PROMPTS = _env_bool("MOA_LOG_PROMPTS", False)
+# Request body, workload, rate, concurrency, and orchestration limits.
+MAX_REQUEST_BYTES = int(os.getenv("MOA_MAX_REQUEST_BYTES", str(2 * 1024 * 1024)))
+MAX_CONCURRENT_REQUESTS = int(os.getenv("MOA_MAX_CONCURRENT_REQUESTS", "16"))
+RATE_LIMIT_RPM = int(os.getenv("MOA_RATE_LIMIT_RPM", "120"))
+REQUEST_TIMEOUT = float(os.getenv("MOA_REQUEST_TIMEOUT", "300"))
+MAX_CLIENT_MAX_TOKENS = int(os.getenv("MOA_MAX_CLIENT_MAX_TOKENS", "16384"))
+# Agentic safety controls.
+JUDGE_FAIL_CLOSED = _env_bool("MOA_JUDGE_FAIL_CLOSED", False)
+JUDGE_REVIEW_FIRST_TURN = _env_bool("MOA_JUDGE_REVIEW_FIRST_TURN", False)
+VALIDATE_TOOL_CALLS = _env_bool("MOA_VALIDATE_TOOL_CALLS", True)
+# Optional HMAC secret for scoping client x-opencode-session headers per principal.
+SESSION_HMAC_SECRET = os.getenv("MOA_SESSION_SECRET", "")
 
 # Aggregator / "mixture" instruction (Mixture-of-Agents paper, adapted).
 AGGREGATOR_SYSTEM_PROMPT = (
@@ -247,45 +316,93 @@ CODE_REFINE_SYSTEM_PROMPT = (
     "bugs, and output ONLY the final runnable code inside a single fenced ```python code block."
 )
 
+CODE_REPAIR_SYSTEM_PROMPT = (
+    "You are a senior competitive programmer and software engineer. Your synthesized Python "
+    "solution failed public sample execution checks (wrong output, runtime error, or syntax error). "
+    "Diagnose the exact root cause from the sample failure trace, fix the algorithm or edge case, "
+    "and output ONLY the complete corrected runnable Python code inside a single fenced ```python "
+    "code block (no prose, no headings, no apologies)."
+)
+
 # Synthesis prompt selector for production proxy & MOA orchestration:
-#   "code"  (default) = CODE_AGGREGATOR_SYSTEM_PROMPT / CODE_3OUTCOME_SYSTEM_PROMPT
+#   "auto"  (default) = TypeSafe Jev classifies each request as "code" vs "essay"
+#                       (cached; falls back to heuristic when Jev is unavailable).
+#   "code"            = always CODE_AGGREGATOR_SYSTEM_PROMPT / CODE_3OUTCOME_SYSTEM_PROMPT
 #                       (+25% pass@1 on LiveCodeBench HARD vs essay prompt, -18% tokens).
-#   "essay"           = original Markdown/tables/Bottom-Line AGGREGATOR_SYSTEM_PROMPT.
-#   "auto"            = use code prompt when coding cues are detected, else essay prompt.
-MOA_PROMPT_STYLE = os.getenv("MOA_PROMPT_STYLE", "code").strip().lower()
+#   "essay"           = always Markdown/tables/Bottom-Line AGGREGATOR_SYSTEM_PROMPT
+#                       (+13% verified coverage on security/architecture audits vs code prompt).
+#   "jev"             = explicit alias for Jev-powered "auto" classification.
+MOA_PROMPT_STYLE = os.getenv("MOA_PROMPT_STYLE", "auto").strip().lower()
+PROMPT_STYLE_CACHE_SIZE = int(os.getenv("MOA_PROMPT_STYLE_CACHE_SIZE", "256"))
+
+JEV_PROMPT_STYLE_QUESTIONS = {
+    "prompt_style": {
+        "type": "choice",
+        "instructions": (
+            "Classify whether the best final answer to `user_request` is ONLY clean runnable code "
+            "(no explanations, headings, or tables) or a structured Markdown explanation/review/report."
+        ),
+        "criteria": {
+            "code": (
+                "The user is asking to write, implement, complete, fix, or refactor a specific "
+                "function, algorithm, script, or program where the ideal output is runnable code "
+                "only (for example coding benchmarks, competitive programming, or implement-this-function tasks)."
+            ),
+            "essay": (
+                "The user is asking for a security audit, code review, vulnerability list, "
+                "explanation, architecture/trade-off analysis, comparison table, README/docs, "
+                "or general non-coding answer where structured Markdown prose and headings are best "
+                "(even if source code is pasted in the prompt for inspection)."
+            ),
+        },
+    },
+}
+
+_ESSAY_INTENT_CUES = (
+    "security audit", "security improvement", "vulnerabilit", "code review",
+    "list all", "list out", "compare", "comparison", "trade-off", "tradeoff",
+    "pros and cons", "explain", "architecture", "markdown report", "audit report",
+    "summarize", "summary", "readme", "documentation", "best practice", "recommend",
+)
 
 _CODE_CUES = (
-    "```", "def ", "class ", "function ", "import ", "return ", "traceback",
-    "pytest", "unittest", "stdin", "stdout", ".py", ".ts", ".js", ".go", ".rs",
-    ".cpp", ".java", "algorithm", "implement", "refactor", "debug", "bug", "sql",
+    "implement ", "write a python", "write a function", "complete the following",
+    "starter code", "class solution", "stdin", "stdout", "def ", "pytest",
+    "unittest", "algorithm", "refactor ", "fix the bug", "sql query",
 )
 
 
 def _looks_like_coding(messages) -> bool:
     if not messages:
         return True
-    blob = " ".join(
+    user_parts = [
         str(m.get("content") or "")
         for m in messages
         if isinstance(m, dict) and m.get("role") in ("user", "system")
+    ]
+    # Focus heuristic on instruction framing (head + tail), not huge pasted code bodies.
+    head_tail = " ".join(
+        (p[:1200] + " " + p[-600:]) if len(p) > 2000 else p for p in user_parts
     ).lower()
-    return any(cue in blob for cue in _CODE_CUES)
+    if any(cue in head_tail for cue in _ESSAY_INTENT_CUES):
+        return False
+    return any(cue in head_tail for cue in _CODE_CUES)
 
 
-def aggregator_system_prompt(messages=None) -> str:
-    style = (MOA_PROMPT_STYLE or "code").strip().lower()
+def aggregator_system_prompt(messages=None, *, style_override: str | None = None) -> str:
+    style = (style_override or MOA_PROMPT_STYLE or "auto").strip().lower()
     if style == "essay":
         return AGGREGATOR_SYSTEM_PROMPT
-    if style == "auto":
+    if style in ("auto", "jev"):
         return CODE_AGGREGATOR_SYSTEM_PROMPT if _looks_like_coding(messages) else AGGREGATOR_SYSTEM_PROMPT
     return CODE_AGGREGATOR_SYSTEM_PROMPT
 
 
-def synth_3outcome_system_prompt(messages=None) -> str:
-    style = (MOA_PROMPT_STYLE or "code").strip().lower()
+def synth_3outcome_system_prompt(messages=None, *, style_override: str | None = None) -> str:
+    style = (style_override or MOA_PROMPT_STYLE or "auto").strip().lower()
     if style == "essay":
         return SYNTH_3OUTCOME_SYSTEM
-    if style == "auto":
+    if style in ("auto", "jev"):
         return CODE_3OUTCOME_SYSTEM_PROMPT if _looks_like_coding(messages) else SYNTH_3OUTCOME_SYSTEM
     return CODE_3OUTCOME_SYSTEM_PROMPT
 
