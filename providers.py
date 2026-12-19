@@ -120,6 +120,7 @@ MODELS: Dict[str, Tuple[str, str]] = {
     "deepseek-v4-pro":   ("opencode", os.getenv("DEEPSEEK_PRO_MODEL",   "deepseek-v4-pro")),
     "deepseek-v4-flash": ("opencode", os.getenv("DEEPSEEK_FLASH_MODEL", "deepseek-v4-flash")),
     "deepseek-v4.1-flash": ("opencode", os.getenv("DEEPSEEK_V41_FLASH_MODEL", "deepseek-v4.1-flash")),
+    "deepseek-v4.1-flash-fast": ("opencode", os.getenv("DEEPSEEK_V41_FLASH_FAST_MODEL", "deepseek-v4.1-flash-fast")),
     "mimo-v2.5":         ("opencode", os.getenv("MIMO_MODEL",           "mimo-v2.5")),
     "gpt-5.6-luna":      ("opencode", os.getenv("GPT_LUNA_MODEL",       "gpt-5.6-luna")),
     "gpt-6-luna":        ("opencode", os.getenv("GPT_6_LUNA_MODEL",     "gpt-6-luna")),
@@ -559,7 +560,7 @@ async def jev_systemone(state, questions: dict, model: Optional[str] = None) -> 
     if not key:
         raise RuntimeError("TYPESAFE_API_KEY is not set")
     base = os.getenv("TYPESAFE_BASE_URL", "https://api.typesafe.ai").rstrip("/")
-    model_id = model or os.getenv("JEV_MODEL", "jev-latest")
+    model_id = model or os.getenv("JEV_MODEL", "jev-1.16.0")
     payload = {"state": state, "model": model_id, "questions": questions}
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     client = _http_client()

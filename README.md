@@ -49,19 +49,21 @@ Streaming (`stream=true`) and OpenAI tool calling (`tools=[...]`) are both suppo
 
 `server.py` automatically splits requests into two optimized paths:
 
-1. **Non-tool requests (single-turn / coding & analysis):** Runs a 1-layer Fusion-style MoA — fast `minimal` drafts from `[gpt-6-luna, glm-5.3-flash-go, deepseek-v4-pro]` synthesized by `gpt-6-luna` (`medium`). With `MOA_PROMPT_STYLE=auto` (default), **TypeSafe Jev** classifies each prompt (cached via `_PROMPT_STYLE_CACHE`) as **`code`** (`CODE_AGGREGATOR_SYSTEM_PROMPT`, +25% on LiveCodeBench HARD) or **`essay`** (`AGGREGATOR_SYSTEM_PROMPT`, +13% verified coverage on security/architecture audits).
-2. **Tool-bearing agentic requests (`MOA_TOOL_MODE=m3judge`):** Offloads the heavy multi-turn tool loop to **MiniMax Token Plan** (`minimax-m3-oai`, fallback `minimax-m2.7`), gates each post-tool step with **TypeSafe Jev** (`jev-latest`, approve/reject + rethink loop), caches the task summary once per session (`MOA_SUMMARY_CACHE_SIZE=256`), and synthesizes the final response via Jev-routed 3-outcome synthesis.
+1. **Non-tool requests (single-turn / coding & analysis):** Runs a 1-layer Fusion-style MoA — `[gpt-6-luna@minimal, glm-5.3-flash-go@minimal, deepseek-v4.1-flash@high]` (**DeepSeek V4.1 Flash 1214**, 6.7× cheaper OpenCode Go quota than old `deepseek-v4-pro`) synthesized by `gpt-6-luna` (`medium`). With `MOA_PROMPT_STYLE=auto` (default), **TypeSafe Jev `jev-1.16.0`** classifies each prompt (cached via `_PROMPT_STYLE_CACHE`) as **`code`** (`CODE_AGGREGATOR_SYSTEM_PROMPT`, +25% on LiveCodeBench HARD) or **`essay`** (`AGGREGATOR_SYSTEM_PROMPT`, +13% verified coverage on security/architecture audits).
+2. **Tool-bearing agentic requests (`MOA_TOOL_MODE=m3judge`):** Offloads the heavy multi-turn tool loop to **MiniMax Token Plan** (`minimax-m3-oai`, fallback `minimax-m2.7`), gates each post-tool step with **TypeSafe Jev `jev-1.16.0`** (24-mo LTSafe, 50% cheaper input tokens, +18.2% selection accuracy over `jev-1.14.0`), caches the task summary once per session (`MOA_SUMMARY_CACHE_SIZE=256`), and synthesizes the final response via Jev-routed 3-outcome synthesis.
 
 ```env
 MOA_PROMPT_STYLE=auto                # auto (TypeSafe Jev code vs essay) | code | essay
 MOA_PROMPT_STYLE_CACHE_SIZE=256      # LRU cache for Jev prompt classifications
 MOA_SUMMARY_CACHE_SIZE=256           # cache task summary once per session (~85% less OC burn)
 MOA_ENFORCE_OPENCODE_POLICY=1        # block argon, kimi, glm-4 / glm-5.4 on OpenCode Go
+JEV_MODEL=jev-1.16.0                 # 24-mo LTSafe, 50% cheaper, +18.2% on hard selection
 
-# Single-turn MoA
-MOA_PROPOSERS=gpt-6-luna,glm-5.3-flash-go,deepseek-v4-pro
+# Single-turn MoA (9/11 = 81.8% on hardest LCB-HARD + ARC Div 1 suite)
+MOA_PROPOSERS=gpt-6-luna,glm-5.3-flash-go,deepseek-v4.1-flash
 MOA_AGGREGATOR=gpt-6-luna
 MOA_PROPOSER_REASONING=minimal
+MOA_PROPOSER_REASONING_OVERRIDES=deepseek-v4.1-flash:high,deepseek-v4.1-flash-fast:high,glm-5.3-flash-go:minimal,gpt-6-luna:minimal
 MOA_AGGREGATOR_REASONING=medium
 
 # Agentic tool loop
@@ -97,8 +99,8 @@ MOA_PANEL_OTHERS=glm-5.3-flash-go,gpt-6-luna
 |---|---|---|---|
 | **MiniMax Token Plan** | Anthropic Messages | `https://api.minimaxi.com/anthropic` | `minimax-m4`, `minimax-m3`, `minimax-m3.1-flash` |
 | **MiniMax OpenAI** | OpenAI (tools) | `https://api.minimaxi.com/v1` | `minimax-m4-oai`, `minimax-m3-oai`, `minimax-m3.1-flash-oai`, `minimax-m2.7` |
-| **OpenCode Go** | OpenAI (tools) | `https://opencode.ai/zen/go/v1` | `gpt-6-luna`, `gpt-5.6-luna`, `glm-5.3-go`, `glm-5.3-flash-go`, `deepseek-v4-pro`, `deepseek-v4.1-flash`, `qwen4-max`, `qwen3.8-max`, `qwen3.8-flash`, `qwen3.7-plus`, `mimo-v2.6-pro`, `mimo-v2.6-flash`, `claude-haiku-5.5` |
-| **TypeSafe Jev** | System One REST | `https://api.typesafe.ai/v1/systemone` | `jev-latest` (typed `Noul` / `Choice` / `Score` decisions, no text generation) |
+| **OpenCode Go** | OpenAI (tools) | `https://opencode.ai/zen/go/v1` | `gpt-6-luna`, `gpt-5.6-luna`, `glm-5.3-go`, `glm-5.3-flash-go`, `deepseek-v4.1-flash` (`1214`), `deepseek-v4.1-flash-fast`, `deepseek-v4-pro`, `qwen4-max`, `qwen3.8-max`, `qwen3.8-flash`, `qwen3.7-plus`, `mimo-v2.6-pro`, `mimo-v2.6-flash`, `claude-haiku-5.5` |
+| **TypeSafe Jev** | System One REST | `https://api.typesafe.ai/v1/systemone` | `jev-1.16.0` (`jev-preview`, LTSafe default), `jev-latest` (`jev-1.14.0`) — typed `Noul` / `Choice` / `Score` decisions |
 | **z.ai Coding Plan** *(optional)* | OpenAI | `https://api.z.ai/api/coding/paas/v4` | `glm-5.2`, `glm-5.3`, `glm-5.3-flash` |
 | **Local `llama-server`** *(optional)* | OpenAI | `http://127.0.0.1:8080/v1` | `qwen4-35b-a3b-lite` |
 
@@ -168,6 +170,7 @@ Evaluates whether MoA **increases or decreases** programming ability with object
 
 | Suite | Winning Design | Pass@1 | Δ vs. Best Single | Key Takeaway |
 |---|---|---:|---:|---|
+| **Hardest 11 (8 LCB HARD + 3 ARC Div 1)** | `new:opt1-moa-ds1214-hi` | **81.8%** (9/11) | **+9.1%** vs `ds-v4.1-flash-1214@high` (8/11), **+27.3%** vs `gpt-6-luna` (6/11) | DS-1214 solo jumped +62.5% over old DS-Pro (6/8 vs 1/8); `jev-1.16.0` beat `jev-1.14.0` by **+18.2%** (`8/11` vs `6/11`) |
 | **5-Level Ladder (L1–L4 Algos)** (12) | Option 1 MoA & Gemini 4 Neon | **100.0%** (12/12) | **+8.3%** vs `gpt-6-luna` (11/12), **+25.0%** vs `qwen4-max` (9/12) | Option 1 MoA solved ARC Div 1 `arc196_c` where both single models failed |
 | **Server Security Audit** (20 areas) | Option 1 MoA (`essay`) | **78%** (15.5/20, 0 FP) | **+35%** vs `gpt-6-luna` single (43%, 8.5/20) | MoA nearly doubled verified findings over single model while filtering proposer noise |
 | **LiveCodeBench v6 HARD** (8) | `hard:classic-code-gpt6` | **75.0%** (6/8) | **+12.5%** vs `qwen4-max` (62.5%), **+25.0%** vs `gpt-6-luna` (50.0%) | Solved `abc397_g` (0/5 singles solved); `classic-essay` dropped to **50.0%** (-25%) |
@@ -244,7 +247,7 @@ Run the full unit, security & calibration test suite (118 tests, zero network ca
 | `code_bench.py` | Execution-verified programming benchmark CLI (Track A, Track B, compare, HTML report) |
 | `benchmarks/` | Isolated subprocess evaluators (`sandbox.py`), official dataset loaders (`datasets.py`), 12 multi-file agentic tasks & runner |
 | `scripts/render_html_report.py` / `render_ladder_html.py` | Generates self-contained editorial HTML infographics (`results/report.html`, `results/ladder_report.html`) |
-| `scripts/run_ladder.py` / `run_security_audit.py` | Reproducible 5-level progressive ladder & server security audit harnesses |
+| `scripts/run_ladder.py` / `run_security_audit.py` / `run_new_ds_jev_hard.py` | Reproducible 5-level ladder, security audit & DS-1214/Jev-1.16 hardest-suite harnesses |
 | `scripts/run_external_bench.sh` | Command generator for EvalPlus, BigCodeBench, Aider, Inspect AI, and mini-SWE-agent |
 | `scripts/run_qwen4_lite_cpu.sh` | Starts local CPU `llama-server` for `qwen4-35b-a3b-lite` |
 | `examples/` | Custom design templates (`custom_designs.json`) and full benchmark matrix (`live_experiment.json`) |

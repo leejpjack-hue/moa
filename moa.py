@@ -268,7 +268,7 @@ async def _propose(model_key: str, messages: List[dict]) -> Tuple[str, Optional[
         text = await providers.complete(
             model_key, messages, config.PROPOSER_TEMPERATURE,
             config.PROPOSER_MAX_TOKENS,
-            config.reasoning_for(model_key, config.PROPOSER_REASONING),
+            config.proposer_reasoning_for(model_key, config.PROPOSER_REASONING),
         )
         return model_key, (text or None)
     except Exception as e:  # noqa: BLE001

@@ -411,3 +411,13 @@ def test_classic_auto_design_uses_jev_prompt_style(monkeypatch):
     assert out == "draft-or-final"
     assert meta["prompt_style"] == "essay"
     assert any(config.AGGREGATOR_SYSTEM_PROMPT in s for s in captured_sys)
+
+
+def test_upgraded_ds1214_and_jev116_production_defaults():
+    assert config.JEV_MODEL == "jev-1.16.0"
+    assert "deepseek-v4.1-flash" in config.PROPOSERS
+    assert "deepseek-v4.1-flash-fast" in providers.MODELS
+    assert config.proposer_reasoning_for("deepseek-v4.1-flash") == "high"
+    assert config.proposer_reasoning_for("gpt-6-luna") == "minimal"
+    assert config.proposer_reasoning_for("glm-5.3-flash-go") == "minimal"
+

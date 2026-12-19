@@ -10,10 +10,10 @@ from dotenv import load_dotenv
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
-# --- MOA recipe: benchmark-winning Option 1 (LiveCodeBench HARD + Agentic) ---
+# --- MOA recipe: benchmark-winning Option 1 (DS V4.1 Flash 1214 + Jev 1.16.0) ---
 # Set these to whatever the benchmark (`code_bench.py`) tells you wins.
 # Panel (proposers) + judge (aggregator).
-_raw_proposers = os.getenv("MOA_PROPOSERS", "gpt-6-luna,glm-5.3-flash-go,deepseek-v4-pro")
+_raw_proposers = os.getenv("MOA_PROPOSERS", "gpt-6-luna,glm-5.3-flash-go,deepseek-v4.1-flash")
 PROPOSERS = [p.strip() for p in _raw_proposers.split(",") if p.strip()]
 AGGREGATOR = os.getenv("MOA_AGGREGATOR", "gpt-6-luna")
 
@@ -30,8 +30,22 @@ AGGREGATOR_TEMPERATURE = float(os.getenv("MOA_AGGREGATOR_TEMP", "0.3"))
 # 1M is the *context* window; 131072 (128K) is the max *output* these APIs accept.
 PROPOSER_MAX_TOKENS = int(os.getenv("MOA_PROPOSER_MAX_TOKENS", "16384"))
 AGGREGATOR_MAX_TOKENS = int(os.getenv("MOA_AGGREGATOR_MAX_TOKENS", "16384"))
-PROPOSER_REASONING = os.getenv("MOA_PROPOSER_REASONING", "minimal")   # think OFF
+PROPOSER_REASONING = os.getenv("MOA_PROPOSER_REASONING", "minimal")   # think OFF by default
 AGGREGATOR_REASONING = os.getenv("MOA_AGGREGATOR_REASONING", "medium")
+# Per-proposer reasoning overrides (format: "model_key:effort,model_key:effort").
+# DeepSeek V4.1 Flash 1214 excels with high reasoning (+25% over minimal) while
+# keeping gpt-6-luna and glm-5.3-flash-go fast at minimal (9/11 = 81.8% on hardest suite).
+_raw_proposer_reasoning = os.getenv(
+    "MOA_PROPOSER_REASONING_OVERRIDES",
+    "deepseek-v4.1-flash:high,deepseek-v4.1-flash-fast:high,glm-5.3-flash-go:minimal,gpt-6-luna:minimal",
+)
+PROPOSER_REASONING_OVERRIDES = {
+    k.strip(): v.strip()
+    for pair in _raw_proposer_reasoning.split(",")
+    if ":" in pair
+    for k, v in [pair.split(":", 1)]
+    if k.strip() and v.strip()
+}
 
 # Tool-turn handling for agentic clients (Hermes sends tools every turn):
 #   "driver"      = Fusion-style (recommended). A cheap driver model (MOA_DRIVER)
@@ -72,7 +86,7 @@ MOA_M3_FALLBACK = os.getenv("MOA_M3_FALLBACK", "minimax-m2.7")
 DIFFGATE_DRIVER = os.getenv("DIFFGATE_DRIVER", "minimax-m3.1-flash-oai")
 DIFFGATE_PANEL = [m.strip() for m in os.getenv("DIFFGATE_PANEL", "deepseek-v4.1-flash").split(",") if m.strip()]
 DIFFGATE_JUDGE = os.getenv("DIFFGATE_JUDGE", "glm-5.3-flash-go")
-DIFFGATE_JUDGE2 = os.getenv("DIFFGATE_JUDGE2", "deepseek-v4-pro")
+DIFFGATE_JUDGE2 = os.getenv("DIFFGATE_JUDGE2", "deepseek-v4.1-flash")
 DIFFGATE_DIFFICULTY_MODEL = os.getenv("DIFFGATE_DIFFICULTY_MODEL", "deepseek-v4.1-flash")
 DIFFGATE_THRESHOLD = int(os.getenv("DIFFGATE_THRESHOLD", "6"))
 DIFFGATE_JUDGE_ROUNDS = int(os.getenv("DIFFGATE_JUDGE_ROUNDS", "2"))
@@ -95,6 +109,13 @@ def reasoning_for(model_key: str, fallback: str = "minimal") -> str:
     """Effort for a logical model key. Named models use their default first."""
     return MODEL_REASONING_DEFAULTS.get(model_key, fallback)
 
+
+def proposer_reasoning_for(model_key: str, fallback: str = "") -> str:
+    """Reasoning effort for a single-turn MoA proposer (honors per-proposer overrides)."""
+    if model_key in PROPOSER_REASONING_OVERRIDES:
+        return PROPOSER_REASONING_OVERRIDES[model_key]
+    return fallback or PROPOSER_REASONING
+
 SUMMARY_SYSTEM = (
     "Summarize the user's current task/request in 100 words or fewer. Capture the "
     "goal and key constraints. Output only the summary, no preamble."
@@ -107,7 +128,8 @@ SUMMARY_CACHE_SIZE = int(os.getenv("MOA_SUMMARY_CACHE_SIZE", "256"))
 # https://docs.typesafe.ai/api
 TYPESAFE_API_KEY = os.getenv("TYPESAFE_API_KEY", "")
 TYPESAFE_BASE_URL = os.getenv("TYPESAFE_BASE_URL", "https://api.typesafe.ai").rstrip("/")
-JEV_MODEL = os.getenv("JEV_MODEL", "jev-latest")
+# Pin jev-1.16.0 (24-mo LTSafe, 50% cheaper, +18.2% on hard selection vs jev-1.14.0).
+JEV_MODEL = os.getenv("JEV_MODEL", "jev-1.16.0")
 # Approve when P(sound next step) is at least this. The question's criteria already
 # count uncertain cases as yes, so 0.5 rejects only a genuine no.
 JEV_APPROVE_MIN = float(os.getenv("JEV_APPROVE_MIN", "0.5"))

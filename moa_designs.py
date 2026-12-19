@@ -347,13 +347,15 @@ def pick_best_from_jev(answers: dict, n: int) -> Tuple[int, List[float]]:
     return 0, scores
 
 
-async def jev_select_candidates(problem: str, candidates: List[Tuple[str, str]]) -> Tuple[int, List[float], bool]:
+async def jev_select_candidates(
+    problem: str, candidates: List[Tuple[str, str]], *, jev_model: Optional[str] = None
+) -> Tuple[int, List[float], bool]:
     """Ask TypeSafe Jev to pick & score candidates. Returns (best_idx, scores, ok)."""
     if len(candidates) <= 1:
         return 0, [1.0] * len(candidates), True
     state, questions = build_jev_select_payload(problem, candidates)
     try:
-        data = await providers.jev_systemone(state, questions, config.JEV_MODEL)
+        data = await providers.jev_systemone(state, questions, jev_model or config.JEV_MODEL)
         best_idx, scores = pick_best_from_jev(data.get("answers") or {}, len(candidates))
         return best_idx, scores, True
     except Exception as e:  # noqa: BLE001
@@ -361,14 +363,16 @@ async def jev_select_candidates(problem: str, candidates: List[Tuple[str, str]])
         return 0, [0.0] * len(candidates), False
 
 
-async def jev_check_escalation(problem: str, draft: str) -> Tuple[float, float, bool]:
+async def jev_check_escalation(
+    problem: str, draft: str, *, jev_model: Optional[str] = None
+) -> Tuple[float, float, bool]:
     """Ask TypeSafe Jev if a single fast draft is bug-free. Returns (sound_noul, difficulty_0_to_10, ok)."""
     state = {
         "problem": _clip(problem, 12000),
         "candidate_solution": _clip(draft, 24000),
     }
     try:
-        data = await providers.jev_systemone(state, config.JEV_CODE_ESCALATE_QUESTIONS, config.JEV_MODEL)
+        data = await providers.jev_systemone(state, config.JEV_CODE_ESCALATE_QUESTIONS, jev_model or config.JEV_MODEL)
         ans = data.get("answers") or {}
         noul = float((ans.get("solution_sound") or {}).get("noul", 0.0))
         # Jev Score over 5 criteria (indices 0..4) returns an expected value in [0.0, 4.0].
@@ -430,7 +434,8 @@ async def run_single_turn_design(
                     try:
                         # Only cache layer 0 (later layers depend on earlier drafts)
                         use_cache = cache if layer_idx == 0 else None
-                        txt, hit = await _complete_cached(m, cur_msgs, p_temp, p_max, p_reason, cache=use_cache)
+                        mr = p.get("per_model_reasoning", {}).get(m, p_reason)
+                        txt, hit = await _complete_cached(m, cur_msgs, p_temp, p_max, mr, cache=use_cache)
                         return m, txt, hit
                     except Exception as e:  # noqa: BLE001
                         log.warning("design %s proposer %s failed: %s", spec.name, m, e)
@@ -509,7 +514,9 @@ async def run_single_turn_design(
                 return "", meta
 
             prob = _problem_text(messages)
-            best_idx, scores, jev_ok = await jev_select_candidates(prob, cands)
+            jev_m = p.get("jev_model")
+            best_idx, scores, jev_ok = await jev_select_candidates(prob, cands, jev_model=jev_m)
+            meta["jev_model"] = jev_m or config.JEV_MODEL
             meta["jev_ok"] = jev_ok
             meta["jev_selected"] = cands[best_idx][0]
             meta["jev_scores"] = {cands[i][0]: round(scores[i], 3) for i in range(len(cands))}
@@ -541,9 +548,11 @@ async def run_single_turn_design(
             meta["cache_hits"] += int(hit)
 
             prob = _problem_text(messages)
-            noul, diff_10, jev_ok = await jev_check_escalation(prob, draft)
+            jev_m = p.get("jev_model")
+            noul, diff_10, jev_ok = await jev_check_escalation(prob, draft, jev_model=jev_m)
             min_noul = float(p.get("escalate_min_noul", config.JEV_CODE_ESCALATE_MIN))
             max_diff = float(p.get("escalate_max_diff", 7.0))
+            meta["jev_model"] = jev_m or config.JEV_MODEL
             meta["jev_ok"] = jev_ok
             meta["jev_noul"] = round(noul, 3)
             meta["jev_difficulty"] = diff_10
@@ -893,8 +902,14 @@ def build_default_designs() -> Dict[str, DesignSpec]:
         DesignSpec(
             name="baseline:deepseek-v4.1-flash",
             kind="single",
-            description="Single model baseline: DeepSeek-V4.1-Flash via OpenCode Go (medium reasoning)",
-            params={"model": "deepseek-v4.1-flash", "reasoning": "medium", "temperature": 0.2},
+            description="Single model baseline: DeepSeek-V4.1-Flash 1214 via OpenCode Go (high reasoning)",
+            params={"model": "deepseek-v4.1-flash", "reasoning": "high", "temperature": 0.2},
+        ),
+        DesignSpec(
+            name="baseline:deepseek-v4.1-flash-fast",
+            kind="single",
+            description="Single model baseline: DeepSeek-V4.1-Flash 1214 Fast via OpenCode Go (high reasoning)",
+            params={"model": "deepseek-v4.1-flash-fast", "reasoning": "high", "temperature": 0.2},
         ),
         DesignSpec(
             name="baseline:glm-5.3-go",
@@ -937,9 +952,14 @@ def build_default_designs() -> Dict[str, DesignSpec]:
         DesignSpec(
             name="classic-auto",
             kind="classic_auto",
-            description="Option 1 MoA with TypeSafe Jev auto prompt router (code vs essay): [GPT-6 + GLM-5.3-Flash + DS-V4-Pro] => GPT-6",
+            description="Option 1 MoA (DS-1214 + Jev-1.16 auto router): [GPT-6@min, GLM-5.3-Flash@min, DS-1214@high] => GPT-6@med",
             params={
-                "proposers": ["gpt-6-luna", "glm-5.3-flash-go", "deepseek-v4-pro"],
+                "proposers": ["gpt-6-luna", "glm-5.3-flash-go", "deepseek-v4.1-flash"],
+                "per_model_reasoning": {
+                    "gpt-6-luna": "minimal",
+                    "glm-5.3-flash-go": "minimal",
+                    "deepseek-v4.1-flash": "high",
+                },
                 "aggregator": "gpt-6-luna",
                 "proposer_reasoning": "minimal",
                 "agg_reasoning": "medium",
