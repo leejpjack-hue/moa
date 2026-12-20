@@ -631,4 +631,94 @@ def test_v3_detailed_assert_trace_adaptive_rescue_and_cross_provider_failover(mo
         bad_spec.validate_policy()
 
 
+def test_v4_adversarial_verification_self_validated_oracle_and_plan_rescue(monkeypatch):
+    import code_adv_verify
+
+    # 1. Self-validated brute-force oracle accepts valid oracle and rejects hallucinated oracle
+    stdin_prompt = "Print 2*N.\n\nSample Input 1\n3\n\nSample Output 1\n6\n"
+    good_brute = "n = int(input())\nprint(2 * n)\n"
+    bad_brute = "n = int(input())\nprint(n + 1)\n"
+    ok1, _ = code_adv_verify.validate_brute_oracle(good_brute, stdin_prompt)
+    ok2, _ = code_adv_verify.validate_brute_oracle(bad_brute, stdin_prompt)
+    assert ok1 is True
+    assert ok2 is False
+
+    # 2. End-to-end v4 adversarial verification catches hidden edge case missed by public examples
+    fn_prompt = (
+        "Implement `esc(s)` converting `\\n` to newline and leaving other chars intact.\n\n"
+        "### Public Examples\n"
+        "```python\n"
+        "assert esc('abc') == 'abc'\n"
+        "```\n"
+    )
+    partial_code = "```python\ndef esc(s):\n    return s\n```"  # passes public example, fails \n!
+    full_code = "```python\ndef esc(s):\n    return s.replace('\\\\n', '\\n')\n```"
+    broken_pub = "```python\ndef esc(s):\n    return 'WRONG'\n```"
+    adv_suite_json = "```json\n" + json.dumps([
+        {"name": "newline_escape", "category": "spec_edge", "code": "assert esc('a\\\\nb') == 'a\\nb'"}
+    ]) + "\n```"
+
+    async def fake_v4_adv_fix(model_key, m_list, _temp, _max_tok, reasoning=None):
+        sys_txt = str(m_list[0].get("content") or "")
+        last = str(m_list[-1].get("content") or "")
+        if "adversarial systems-testing engineer" in sys_txt:
+            return adv_suite_json
+        if "<adversarial_findings>" in last:
+            assert "newline_escape" in last
+            return full_code
+        return partial_code
+
+    monkeypatch.setattr(providers, "complete", fake_v4_adv_fix)
+    spec_v4 = moa_designs.resolve_design("design:exec-opt1-v4")
+    spec_v4.validate_policy()
+    ans, meta = asyncio.run(moa_designs.run_single_turn_design(spec_v4, [{"role": "user", "content": fn_prompt}]))
+    assert ans == full_code
+    assert meta.get("adv_defects_found") is True
+    assert meta.get("adv_repair_accepted") is True
+
+    # 3. Anti-regression guard: reject adversarial repair if it breaks official public examples
+    async def fake_v4_adv_regress(model_key, m_list, _temp, _max_tok, reasoning=None):
+        sys_txt = str(m_list[0].get("content") or "")
+        last = str(m_list[-1].get("content") or "")
+        if "adversarial systems-testing engineer" in sys_txt:
+            return adv_suite_json
+        if "<adversarial_findings>" in last:
+            return broken_pub
+        return partial_code
+
+    monkeypatch.setattr(providers, "complete", fake_v4_adv_regress)
+    ans_safe, meta_safe = asyncio.run(moa_designs.run_single_turn_design(spec_v4, [{"role": "user", "content": fn_prompt}]))
+    assert ans_safe == partial_code
+    assert meta_safe.get("adv_repair_rejected_pub_regression") is True
+
+    # 4. 2-Stage Plan-Then-Code Boss Rescue triggers when all proposers + repair rounds fail
+    async def fake_v4_plan_rescue(model_key, m_list, _temp, _max_tok, reasoning=None):
+        sys_txt = str(m_list[0].get("content") or "")
+        last = str(m_list[-1].get("content") or "")
+        if "adversarial" in sys_txt:
+            return "```json\n[]\n```"
+        if "<algorithm_plan>" in last:
+            return "```python\nn = int(input())\nprint(2 * n)\n```"
+        if "algorithm blueprint" in sys_txt:
+            return "Plan: read N and print 2*N."
+        return "```python\nprint(999)\n```"
+
+    monkeypatch.setattr(providers, "complete", fake_v4_plan_rescue)
+    ans_plan, meta_plan = asyncio.run(moa_designs.run_single_turn_design(spec_v4, [{"role": "user", "content": stdin_prompt}]))
+    assert "2 * n" in ans_plan
+    assert meta_plan.get("v4_plan_rescue_used") is True
+    assert meta_plan.get("v4_plan_improved") is True
+
+    # 5. Policy guard blocks forbidden OpenCode Go models in adv_model / plan_model
+    bad_v4 = moa_designs.DesignSpec(
+        name="bad-v4",
+        kind="classic_code",
+        description="blocked adv_model",
+        params={"proposers": ["gpt-6-luna"], "aggregator": "gpt-6-luna", "adv_model": "kimi-k3"},
+    )
+    with pytest.raises(PermissionError):
+        bad_v4.validate_policy()
+
+
+
 

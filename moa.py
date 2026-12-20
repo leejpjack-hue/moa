@@ -239,6 +239,81 @@ def build_repair_messages(
     return [{"role": "system", "content": sys_content}, *rest, repair_msg]
 
 
+def build_adversarial_repair_messages(
+    messages: List[dict],
+    candidate_code: str,
+    adv_report: str,
+) -> List[dict]:
+    """Build a guarded v4 adversarial repair prompt from blind test-time verification findings."""
+    rest = [m for m in messages if m.get("role") != "system"]
+    sys_parts = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
+    sys_content = (
+        "\n\n".join(sys_parts + [config.CODE_V4_ADV_REPAIR_SYSTEM_PROMPT])
+        if sys_parts else config.CODE_V4_ADV_REPAIR_SYSTEM_PROMPT
+    )
+    user_msg = {
+        "role": "user",
+        "content": (
+            "Your current solution passed the official public examples, but adversarial test-time "
+            "verification uncovered the following issues:\n"
+            f"<adversarial_findings>\n{_escape_xml_tag(adv_report, 'adversarial_findings')}\n</adversarial_findings>\n\n"
+            f"<current_solution>\n{_escape_xml_tag(candidate_code, 'current_solution')}\n</current_solution>\n\n"
+            "Fix every real bug, counterexample, TLE bottleneck, or missing specification construct "
+            "while keeping 100% of official public examples passing. Output ONLY the complete "
+            "corrected Python 3 code inside a single ```python block."
+        ),
+    }
+    return [{"role": "system", "content": sys_content}, *rest, user_msg]
+
+
+def build_plan_rescue_messages(
+    messages: List[dict],
+    failed_code: str,
+    failure_summary: str,
+) -> List[dict]:
+    """Stage A of v4 2-stage Plan-Then-Code Boss Rescue: concise mathematical blueprint only."""
+    rest = [m for m in messages if m.get("role") != "system"]
+    sys_parts = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
+    sys_content = (
+        "\n\n".join(sys_parts + [config.CODE_V4_PLAN_SYSTEM_PROMPT])
+        if sys_parts else config.CODE_V4_PLAN_SYSTEM_PROMPT
+    )
+    user_msg = {
+        "role": "user",
+        "content": (
+            "Previous direct coding attempts failed public sample verification:\n"
+            f"<prior_failure>\n{_escape_xml_tag(failure_summary, 'prior_failure')}\n</prior_failure>\n\n"
+            "Step back from coding and derive the exact mathematical algorithm blueprint and "
+            "Sample 1 dry-run (<= 900 words, NO full Python code)."
+        ),
+    }
+    return [{"role": "system", "content": sys_content}, *rest, user_msg]
+
+
+def build_code_from_plan_messages(
+    messages: List[dict],
+    plan_text: str,
+    failure_summary: str,
+) -> List[dict]:
+    """Stage B of v4 2-stage Plan-Then-Code Boss Rescue: clean Python 3 implementation from plan."""
+    rest = [m for m in messages if m.get("role") != "system"]
+    sys_parts = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
+    sys_content = (
+        "\n\n".join(sys_parts + [config.CODE_V4_CODE_FROM_PLAN_SYSTEM_PROMPT])
+        if sys_parts else config.CODE_V4_CODE_FROM_PLAN_SYSTEM_PROMPT
+    )
+    user_msg = {
+        "role": "user",
+        "content": (
+            "Implement the following verified mathematical algorithm blueprint cleanly in Python 3:\n"
+            f"<algorithm_plan>\n{_escape_xml_tag(plan_text, 'algorithm_plan')}\n</algorithm_plan>\n\n"
+            f"Avoid the previous failure mode:\n{_escape_xml_tag(failure_summary, 'prior_failure')}\n\n"
+            "Output ONLY the complete runnable Python 3 code inside a single ```python block."
+        ),
+    }
+    return [{"role": "system", "content": sys_content}, *rest, user_msg]
+
+
 async def gather_proposers_with_quorum(
     items: Sequence[Tuple[str, Callable[[], Awaitable[Any]]]],
     *,

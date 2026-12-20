@@ -132,7 +132,7 @@ class DesignSpec:
         for k in (
             "model", "primary", "aggregator", "fast_model", "critic", "refiner",
             "driver", "fallback", "summarizer", "difficulty_model", "judge1", "judge2",
-            "rescue_model",
+            "rescue_model", "adv_model", "plan_model",
         ):
             v = p.get(k)
             if isinstance(v, str) and v:
@@ -341,39 +341,61 @@ async def _aggregate_with_verify_and_repair(
     adaptive_rescue: bool = False,
     rescue_model: Optional[str] = None,
     rescue_reasoning: str = "high",
+    adv_verify: bool = False,
+    adv_model: Optional[str] = None,
+    adv_reasoning: str = "medium",
+    plan_code_rescue: bool = False,
+    plan_model: Optional[str] = None,
+    peer_candidates: Optional[List[Tuple[str, str]]] = None,
+    cache: Optional[DraftCache] = None,
+    presynthesized_specialist: Optional[Tuple[Any, str, str]] = None,
 ) -> str:
-    """Call aggregator with cross-provider failover + v3 adaptive rescue + multi-round traceback repair."""
+    """Call aggregator with cross-provider failover + v3 adaptive rescue + v4 adversarial verification."""
     agg_chain = [aggregator] + [m for m in (aggregator_fallbacks or []) if m and m != aggregator]
 
-    # v3 Adaptive Rescue Escalation: when ZERO proposers passed all public samples,
-    # escalate synthesis reasoning to `high` (32K) automatically so deep debugging kicks in
-    # ONLY on hard tasks where initial drafts failed.
-    any_proposer_passed = bool(
-        exec_verify and best_fallback and best_fallback[0] is not None and best_fallback[0].all_passed
-    )
-    eff_agg_reason = a_reason
-    if adaptive_rescue and exec_verify and not any_proposer_passed and (a_reason or "").lower() not in ("high", "max"):
-        eff_agg_reason = rescue_reasoning or "high"
-        meta["adaptive_escalated"] = True
+    # v4.1 Specialist-Only Sole-Passer Preservation: when a single high/max reasoning specialist
+    # (e.g. deepseek-v4.1-flash@high) already passed 100% of public samples while weaker proposers
+    # failed, start directly from that specialist draft (skipping destructive weaker-model rewrite!)
+    # and still run v4 adversarial verification + guarded repair on it!
+    used_agg: Optional[str] = None
+    if presynthesized_specialist is not None:
+        spec_v, spec_ans, spec_model = presynthesized_specialist
+        cur_ans, cur_v = spec_ans, spec_v
+        used_agg = spec_model
+        meta["specialist_sole_passer"] = spec_model
+        meta["agg_sample_summary"] = cur_v.summary_line()
+        meta["repairs_attempted"] = 0
+        meta["rescue_used"] = False
+        eff_agg_reason = a_reason
+    else:
+        any_proposer_passed = bool(
+            exec_verify and best_fallback and best_fallback[0] is not None and best_fallback[0].all_passed
+        )
+        eff_agg_reason = a_reason
+        if adaptive_rescue and exec_verify and not any_proposer_passed and (a_reason or "").lower() not in ("high", "max"):
+            eff_agg_reason = rescue_reasoning or "high"
+            meta["adaptive_escalated"] = True
 
-    answer, used_agg = await _complete_with_fallbacks(
-        agg_chain, agg_msgs, a_temp, a_max, eff_agg_reason, meta=meta, stage="aggregate",
-    )
-    if not answer:
-        meta["agg_fallback"] = True
-        return best_fallback[1] if best_fallback else ""
-    if used_agg:
-        meta["agg_model_used"] = used_agg
+        answer, used_agg = await _complete_with_fallbacks(
+            agg_chain, agg_msgs, a_temp, a_max, eff_agg_reason, meta=meta, stage="aggregate",
+        )
+        if not answer:
+            meta["agg_fallback"] = True
+            return best_fallback[1] if best_fallback else ""
+        if used_agg:
+            meta["agg_model_used"] = used_agg
 
-    if not exec_verify:
-        return answer
+        if not exec_verify:
+            return answer
+
+        import code_verify
+        cur_ans = answer
+        cur_v = await asyncio.to_thread(code_verify.verify_candidate_on_samples, cur_ans, prompt_text)
+        meta["agg_sample_summary"] = cur_v.summary_line()
+        meta["repairs_attempted"] = 0
+        meta["rescue_used"] = False
 
     import code_verify
-    cur_ans = answer
-    cur_v = await asyncio.to_thread(code_verify.verify_candidate_on_samples, cur_ans, prompt_text)
-    meta["agg_sample_summary"] = cur_v.summary_line()
-    meta["repairs_attempted"] = 0
-    meta["rescue_used"] = False
 
     n_rounds = max(0, int(repair_rounds))
     for round_idx in range(n_rounds):
@@ -414,9 +436,113 @@ async def _aggregate_with_verify_and_repair(
             if rep_used:
                 meta["repair_model_used"] = rep_used
 
+    # v4 Phase 2: 2-Stage Plan-Then-Code Boss Rescue when all prior attempts STILL fail public samples!
+    if plan_code_rescue and not cur_v.all_passed:
+        pm = plan_model or rescue_model or aggregator
+        plan_chain = [pm] + [m for m in agg_chain if m != pm]
+        plan_msgs = moa.build_plan_rescue_messages(messages, cur_ans, cur_v.detailed_report())
+        plan_text, plan_used = await _complete_with_fallbacks(
+            plan_chain, plan_msgs, 0.2, 12288, rescue_reasoning or "high",
+            meta=meta, stage="v4_plan",
+        )
+        if plan_text:
+            meta["v4_plan_rescue_used"] = True
+            if plan_used:
+                meta["v4_plan_model"] = plan_used
+            code_msgs = moa.build_code_from_plan_messages(messages, plan_text, cur_v.detailed_report())
+            planned_code, code_used = await _complete_with_fallbacks(
+                agg_chain, code_msgs, a_temp, a_max, rescue_reasoning or "high",
+                meta=meta, stage="v4_code_from_plan",
+            )
+            if planned_code:
+                plan_v = await asyncio.to_thread(code_verify.verify_candidate_on_samples, planned_code, prompt_text)
+                if plan_v.score_tuple > cur_v.score_tuple:
+                    cur_ans, cur_v = planned_code, plan_v
+                    meta["agg_sample_summary"] = cur_v.summary_line()
+                    meta["v4_plan_improved"] = True
+                    if code_used:
+                        meta["repair_model_used"] = code_used
+
+    # Monotonic rollback before adversarial phase if a proposer still beat synthesis on official samples
     if best_fallback and best_fallback[0] is not None and best_fallback[0].score_tuple > cur_v.score_tuple:
         meta["agg_reverted_to_best_proposer"] = True
-        return best_fallback[1]
+        cur_ans, cur_v = best_fallback[1], best_fallback[0]
+
+    # v4 Phase 3: Blind Test-Time Adversarial Verification + Guarded Monotonic Repair
+    # Runs ONLY when candidate already passes 100% of official public samples, to catch hidden
+    # edge cases (e.g. missing \n escape, Elo 3352 parity corner, or max-N TLE) without ever
+    # regressing official public samples!
+    if adv_verify and cur_v.all_passed and cur_v.samples_total > 0:
+        import code_adv_verify
+        am = adv_model or aggregator
+        adv_chain = [am] + [m for m in agg_chain if m != am]
+
+        async def _adv_complete(adv_msgs: List[dict]) -> str:
+            for mk in adv_chain:
+                try:
+                    txt, hit = await _complete_cached(mk, adv_msgs, 0.1, 6144, adv_reasoning, cache=cache)
+                    meta["cache_hits"] = int(meta.get("cache_hits", 0)) + int(hit)
+                    if txt and txt.strip():
+                        return txt
+                except Exception as e:  # noqa: BLE001
+                    log.warning("adv_suite model %s failed (%s)", mk, moa._safe_log(str(e), 120))
+            return ""
+
+        suite = await code_adv_verify.synthesize_adversarial_suite(prompt_text, _adv_complete)
+        if suite.mode != "none":
+            audit = await asyncio.to_thread(
+                code_adv_verify.run_adversarial_audit,
+                cur_ans,
+                suite,
+                peer_candidates=peer_candidates,
+            )
+            meta["adv_summary"] = audit.summary_line()
+            meta["adv_oracle_validated"] = audit.oracle_validated
+            meta["adv_defects_found"] = audit.has_actionable_defect
+            if audit.has_actionable_defect:
+                # Up to 2 rounds on high-confidence defects (validated counterexample / hard crash / TLE),
+                # escalating round 2 to `rescue_model` (different model family) if round 1 didn't resolve it!
+                adv_rounds = 2 if audit.has_high_confidence_defect else 1
+                cur_audit = audit
+                for adv_r in range(adv_rounds):
+                    if not cur_audit.has_actionable_defect:
+                        break
+                    is_adv_rescue = bool(adv_r >= 1 and rescue_model and rescue_model != aggregator)
+                    rep_chain = ([rescue_model] + [m for m in agg_chain if m != rescue_model]) if is_adv_rescue else agg_chain
+                    adv_rep_reason = (rescue_reasoning or "high") if cur_audit.has_high_confidence_defect else a_reason
+                    adv_rep_msgs = moa.build_adversarial_repair_messages(
+                        messages, cur_ans, cur_audit.detailed_report(),
+                    )
+                    adv_repaired, adv_used = await _complete_with_fallbacks(
+                        rep_chain, adv_rep_msgs, a_temp, a_max, adv_rep_reason,
+                        meta=meta, stage=f"v4_adv_repair_{adv_r + 1}",
+                    )
+                    meta["adv_repairs_attempted"] = int(meta.get("adv_repairs_attempted", 0)) + 1
+                    if not adv_repaired:
+                        break
+                    pub_check = await asyncio.to_thread(
+                        code_verify.verify_candidate_on_samples, adv_repaired, prompt_text,
+                    )
+                    if pub_check.all_passed:
+                        rep_audit = await asyncio.to_thread(
+                            code_adv_verify.run_adversarial_audit,
+                            adv_repaired,
+                            suite,
+                            peer_candidates=peer_candidates,
+                        )
+                        if rep_audit.rank_tuple > cur_audit.rank_tuple:
+                            cur_ans, cur_v, cur_audit = adv_repaired, pub_check, rep_audit
+                            meta["adv_repair_accepted"] = True
+                            meta["adv_summary_after"] = rep_audit.summary_line()
+                            if adv_used:
+                                meta["adv_repair_model"] = adv_used
+                            if not rep_audit.has_high_confidence_defect:
+                                break
+                        else:
+                            meta.setdefault("adv_repair_accepted", False)
+                    else:
+                        meta["adv_repair_rejected_pub_regression"] = True
+
     return cur_ans
 
 
@@ -669,6 +795,18 @@ async def run_single_turn_design(
                         meta["agg_sample_summary"] = sole_v.summary_line()
                         return sole_txt, meta
 
+            spec_sole: Optional[Tuple[Any, str, str]] = None
+            if exec_verify and bool(p.get("specialist_sole_passer", False)):
+                full_p = [
+                    ((m, txt), v) for (m, txt), v in verified
+                    if v.samples_total > 0 and v.all_passed and v.max_sample_ms < 1000.0
+                ]
+                if len(full_p) == 1:
+                    (sm, stxt), sv = full_p[0]
+                    sr = (per_model_r.get(sm, p_reason) or "").lower()
+                    if sr in ("high", "max"):
+                        spec_sole = (sv, stxt, sm)
+
             agg_msgs = _build_custom_agg_messages(
                 sys_prompt, messages, proposals, labels=labels,
                 sample_notes=sample_notes, detailed_notes=detailed_notes,
@@ -689,6 +827,14 @@ async def run_single_turn_design(
                 adaptive_rescue=bool(p.get("adaptive_rescue", False)),
                 rescue_model=p.get("rescue_model"),
                 rescue_reasoning=str(p.get("rescue_reasoning", "high")),
+                adv_verify=bool(p.get("adv_verify", False)),
+                adv_model=p.get("adv_model"),
+                adv_reasoning=str(p.get("adv_reasoning", "medium")),
+                plan_code_rescue=bool(p.get("plan_code_rescue", False)),
+                plan_model=p.get("plan_model"),
+                peer_candidates=[(m, txt) for (m, txt) in named_proposals],
+                cache=cache,
+                presynthesized_specialist=spec_sole,
             )
             return text, meta
 
@@ -841,6 +987,17 @@ async def run_single_turn_design(
                 detailed_notes=detailed_notes,
             )
             chosen_fb = (verif_by_model.get(top_cands[0][0]), top_cands[0][1]) if exec_verify else (None, top_cands[0][1])
+            spec_sole_jev: Optional[Tuple[Any, str, str]] = None
+            if exec_verify and bool(p.get("specialist_sole_passer", False)):
+                full_p = [
+                    ((m, txt), v) for (m, txt), v in verified
+                    if v.samples_total > 0 and v.all_passed and v.max_sample_ms < 1000.0
+                ]
+                if len(full_p) == 1:
+                    (sm, stxt), sv = full_p[0]
+                    sr = (per_model_r.get(sm, p_reason) or "").lower()
+                    if sr in ("high", "max"):
+                        spec_sole_jev = (sv, stxt, sm)
             text = await _aggregate_with_verify_and_repair(
                 aggregator=aggregator,
                 agg_msgs=agg_msgs,
@@ -857,6 +1014,14 @@ async def run_single_turn_design(
                 adaptive_rescue=bool(p.get("adaptive_rescue", False)),
                 rescue_model=p.get("rescue_model"),
                 rescue_reasoning=str(p.get("rescue_reasoning", "high")),
+                adv_verify=bool(p.get("adv_verify", False)),
+                adv_model=p.get("adv_model"),
+                adv_reasoning=str(p.get("adv_reasoning", "medium")),
+                plan_code_rescue=bool(p.get("plan_code_rescue", False)),
+                plan_model=p.get("plan_model"),
+                peer_candidates=top_cands,
+                cache=cache,
+                presynthesized_specialist=spec_sole_jev,
             )
             return text, meta
 
@@ -1409,6 +1574,85 @@ def build_default_designs() -> Dict[str, DesignSpec]:
                 "sole_passer_passthrough": False,
                 "adaptive_rescue": True,
                 "repair_rounds": 2,
+                "use_quorum": True,
+                "quorum": 2,
+                "quorum_grace_s": 25.0,
+                "quorum_min_wait_s": 95.0,
+            },
+        ),
+        DesignSpec(
+            name="exec-opt1-v4",
+            kind="classic_code",
+            description="MoA v4 Option 1: v3 + Test-Time Adversarial Verification (self-validated brute-force oracle + spec-edge probes + guarded repair) + 2-Stage Plan-Then-Code Boss Rescue",
+            params={
+                "proposers": ["gpt-6-luna", "glm-5.3-flash-go", "deepseek-v4.1-flash"],
+                "per_model_reasoning": {
+                    "gpt-6-luna": "minimal",
+                    "glm-5.3-flash-go": "minimal",
+                    "deepseek-v4.1-flash": "high",
+                },
+                "aggregator": "gpt-6-luna",
+                "aggregator_fallbacks": ["deepseek-v4.1-flash", "minimax-m4-oai", "minimax-m3-oai"],
+                "rescue_model": "deepseek-v4.1-flash",
+                "rescue_reasoning": "high",
+                "adv_verify": True,
+                "adv_model": "gpt-6-luna",
+                "adv_reasoning": "medium",
+                "plan_code_rescue": True,
+                "plan_model": "deepseek-v4.1-flash",
+                "proposer_reasoning": "minimal",
+                "proposer_temp": 0.2,
+                "proposer_max_tokens": 16384,
+                "agg_reasoning": "medium",
+                "agg_max_tokens": 24576,
+                "prompt_version": "v3",
+                "exec_verify": True,
+                "sole_passer_passthrough": False,
+                "specialist_sole_passer": True,
+                "adaptive_rescue": True,
+                "repair_rounds": 1,
+                "use_quorum": True,
+                "quorum": 2,
+                "quorum_grace_s": 25.0,
+                "quorum_min_wait_s": 95.0,
+                "layers": 1,
+            },
+        ),
+        DesignSpec(
+            name="exec-jev116-v4",
+            kind="jev_top2_agg",
+            description="MoA v4 Jev 1.16.0 Top-2 over [GPT-6@med, MiniMax-M4@med, GLM-5.3-Flash@med, DS-1214@high] + Specialist Sole-Passer Preservation + Fuzz-Oracle Adversarial Verification + 2-Stage Plan-Then-Code Boss Rescue",
+            params={
+                "proposers": ["gpt-6-luna", "minimax-m4-oai", "glm-5.3-flash-go", "deepseek-v4.1-flash"],
+                "per_model_reasoning": {
+                    "gpt-6-luna": "medium",
+                    "minimax-m4-oai": "medium",
+                    "glm-5.3-flash-go": "medium",
+                    "deepseek-v4.1-flash": "high",
+                },
+                "per_model_max_tokens": {
+                    "minimax-m4-oai": 24576,
+                },
+                "aggregator": "gpt-6-luna",
+                "aggregator_fallbacks": ["deepseek-v4.1-flash", "minimax-m4-oai", "minimax-m3-oai"],
+                "rescue_model": "deepseek-v4.1-flash",
+                "rescue_reasoning": "high",
+                "adv_verify": True,
+                "adv_model": "gpt-6-luna",
+                "adv_reasoning": "medium",
+                "plan_code_rescue": True,
+                "plan_model": "deepseek-v4.1-flash",
+                "proposer_temp": 0.2,
+                "proposer_max_tokens": 16384,
+                "agg_reasoning": "medium",
+                "agg_max_tokens": 24576,
+                "prompt_version": "v3",
+                "jev_model": "jev-1.16.0",
+                "exec_verify": True,
+                "sole_passer_passthrough": False,
+                "specialist_sole_passer": True,
+                "adaptive_rescue": True,
+                "repair_rounds": 1,
                 "use_quorum": True,
                 "quorum": 2,
                 "quorum_grace_s": 25.0,

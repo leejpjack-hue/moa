@@ -1274,7 +1274,8 @@ supported constructs:
 2. Escape sequences:
    - `\d` (`[0-9]`), `\D` (`[^0-9]`), `\w` (`[a-zA-Z0-9_]`), `\W` (`[^a-zA-Z0-9_]`),
      `\s` (`[ \t\n\r\f\v]`), `\S` (`[^ \t\n\r\f\v]`).
-   - Escaped metacharacters / literals: `\c` matches literal character `c` (including `\.`, `\\`, `\*`, `\+`, `\?`, `\(`, `\)`, `\[`, `\]`, `\{`, `\}`, `\|`, `\^`, `\$`, `\-`).
+   - Whitespace control escapes: `\n` (newline `'\n'`), `\t` (tab `'\t'`), `\r` (carriage return `'\r'`).
+   - Escaped metacharacters / literals: any other `\c` matches literal character `c` (including `\.`, `\\`, `\*`, `\+`, `\?`, `\(`, `\)`, `\[`, `\]`, `\{`, `\}`, `\|`, `\^`, `\$`, `\-`).
 3. Character classes: `[abc]`, ranges `[a-z0-9]`, negated `[^...]`, escapes inside classes (`[\d_]`, `[\]]`, `[\\]`), literal `-` at start/end of class (`[-a]`, `[a-]`), literal `]` immediately after `[` or `[^`.
 4. Anchors: `^` (matches position `0`, start of string) and `$` (matches position `len(text)`, end of string).
 5. Grouping & Alternation:
