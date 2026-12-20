@@ -243,20 +243,31 @@ def build_adversarial_repair_messages(
     messages: List[dict],
     candidate_code: str,
     adv_report: str,
+    *,
+    empirical_truth_table: str = "",
 ) -> List[dict]:
-    """Build a guarded v4 adversarial repair prompt from blind test-time verification findings."""
+    """Build a guarded v4/v5 adversarial repair prompt from blind test-time verification findings."""
     rest = [m for m in messages if m.get("role") != "system"]
     sys_parts = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
     sys_content = (
         "\n\n".join(sys_parts + [config.CODE_V4_ADV_REPAIR_SYSTEM_PROMPT])
         if sys_parts else config.CODE_V4_ADV_REPAIR_SYSTEM_PROMPT
     )
+    tt_block = ""
+    if empirical_truth_table:
+        tt_block = (
+            "\n\nAn exact small-N empirical truth table (from a self-validated brute-force oracle) "
+            "contrasts EVERY failing case against passing cases — use it to falsify any incomplete "
+            "formula and verify your corrected theorem matches 100% of rows:\n"
+            f"<empirical_truth_table>\n{_escape_xml_tag(empirical_truth_table, 'empirical_truth_table')}\n</empirical_truth_table>"
+        )
     user_msg = {
         "role": "user",
         "content": (
             "Your current solution passed the official public examples, but adversarial test-time "
             "verification uncovered the following issues:\n"
-            f"<adversarial_findings>\n{_escape_xml_tag(adv_report, 'adversarial_findings')}\n</adversarial_findings>\n\n"
+            f"<adversarial_findings>\n{_escape_xml_tag(adv_report, 'adversarial_findings')}\n</adversarial_findings>"
+            f"{tt_block}\n\n"
             f"<current_solution>\n{_escape_xml_tag(candidate_code, 'current_solution')}\n</current_solution>\n\n"
             "Fix every real bug, counterexample, TLE bottleneck, or missing specification construct "
             "while keeping 100% of official public examples passing. Output ONLY the complete "
@@ -270,21 +281,50 @@ def build_plan_rescue_messages(
     messages: List[dict],
     failed_code: str,
     failure_summary: str,
+    *,
+    empirical_truth_table: str = "",
+    rescue_reason: str = "sample_failure",
 ) -> List[dict]:
-    """Stage A of v4 2-stage Plan-Then-Code Boss Rescue: concise mathematical blueprint only."""
+    """Stage A of v4/v5 2-stage Plan-Then-Code Boss Rescue: concise mathematical blueprint only."""
     rest = [m for m in messages if m.get("role") != "system"]
     sys_parts = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
     sys_content = (
         "\n\n".join(sys_parts + [config.CODE_V4_PLAN_SYSTEM_PROMPT])
         if sys_parts else config.CODE_V4_PLAN_SYSTEM_PROMPT
     )
+    if rescue_reason == "stress_tle":
+        lead = (
+            "Previous solutions passed tiny public samples ONLY using a slow/exponential approach "
+            "and TIMED OUT under maximum constraints. ABANDON the previous brute-force/slow paradigm "
+            "completely and derive an asymptotically optimal algorithm (polynomial DP / bitmask / "
+            "convex hull / min-cost flow / inclusion-exclusion) that runs comfortably within Python 3 limits:"
+        )
+    elif rescue_reason == "oracle_counterexample":
+        lead = (
+            "Previous solutions passed public samples but were MATHEMATICALLY FALSIFIED by a "
+            "self-validated exact small-N brute-force oracle. ABANDON the incomplete conjecture, "
+            "contrast EVERY [WRONG] row against [OK] rows in the empirical truth table below, "
+            "and prove the complete exact theorem / casework:"
+        )
+    else:
+        lead = "Previous direct coding attempts failed public sample verification:"
+
+    tt_block = ""
+    if empirical_truth_table:
+        tt_block = (
+            "\n\n<empirical_truth_table>\n"
+            f"{_escape_xml_tag(empirical_truth_table, 'empirical_truth_table')}\n"
+            "</empirical_truth_table>"
+        )
     user_msg = {
         "role": "user",
         "content": (
-            "Previous direct coding attempts failed public sample verification:\n"
-            f"<prior_failure>\n{_escape_xml_tag(failure_summary, 'prior_failure')}\n</prior_failure>\n\n"
-            "Step back from coding and derive the exact mathematical algorithm blueprint and "
-            "Sample 1 dry-run (<= 900 words, NO full Python code)."
+            f"{lead}\n"
+            f"<prior_failure>\n{_escape_xml_tag(failure_summary, 'prior_failure')}\n</prior_failure>"
+            f"{tt_block}\n\n"
+            "Step back from coding and derive the exact mathematical algorithm blueprint, "
+            "explicitly verifying your theorem/recurrence on Sample Input 1 and every counterexample "
+            "(<= 1000 words, NO full Python code)."
         ),
     }
     return [{"role": "system", "content": sys_content}, *rest, user_msg]
@@ -294,20 +334,29 @@ def build_code_from_plan_messages(
     messages: List[dict],
     plan_text: str,
     failure_summary: str,
+    *,
+    empirical_truth_table: str = "",
 ) -> List[dict]:
-    """Stage B of v4 2-stage Plan-Then-Code Boss Rescue: clean Python 3 implementation from plan."""
+    """Stage B of v4/v5 2-stage Plan-Then-Code Boss Rescue: clean Python 3 implementation from plan."""
     rest = [m for m in messages if m.get("role") != "system"]
     sys_parts = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
     sys_content = (
         "\n\n".join(sys_parts + [config.CODE_V4_CODE_FROM_PLAN_SYSTEM_PROMPT])
         if sys_parts else config.CODE_V4_CODE_FROM_PLAN_SYSTEM_PROMPT
     )
+    tt_note = ""
+    if empirical_truth_table:
+        tt_note = (
+            "\nEnsure your implementation matches 100% of these exact small-N oracle cases:\n"
+            f"<empirical_truth_table>\n{_escape_xml_tag(empirical_truth_table, 'empirical_truth_table')}\n</empirical_truth_table>\n"
+        )
     user_msg = {
         "role": "user",
         "content": (
             "Implement the following verified mathematical algorithm blueprint cleanly in Python 3:\n"
             f"<algorithm_plan>\n{_escape_xml_tag(plan_text, 'algorithm_plan')}\n</algorithm_plan>\n\n"
-            f"Avoid the previous failure mode:\n{_escape_xml_tag(failure_summary, 'prior_failure')}\n\n"
+            f"Avoid the previous failure mode:\n{_escape_xml_tag(failure_summary, 'prior_failure')}\n"
+            f"{tt_note}\n"
             "Output ONLY the complete runnable Python 3 code inside a single ```python block."
         ),
     }
@@ -322,6 +371,8 @@ async def gather_proposers_with_quorum(
     grace_s: float = 25.0,
     min_wait_s: float = 0.0,
     hard_timeout_s: float = 140.0,
+    protected_keys: Optional[Sequence[str]] = None,
+    protected_timeout_s: Optional[float] = None,
 ) -> List[Tuple[str, Any]]:
     """Run proposer coroutines in parallel with quorum + straggler cutoff.
 
@@ -329,6 +380,10 @@ async def gather_proposers_with_quorum(
     - Once `>= quorum` valid results arrive, allows at most `grace_s` extra seconds
       (after `min_wait_s` has elapsed so intentional high-reasoning proposers are
       not prematurely cancelled when fast minimal drafts finish early).
+    - Any proposer in `protected_keys` (e.g. `high`/`max` reasoning specialists in MoA v5)
+      is never cancelled early by fast-proposer quorum before `protected_timeout_s`
+      (defaults to `hard_timeout_s`); as soon as all protected proposers finish, normal
+      quorum cutoff immediately applies to remaining non-protected stragglers.
     - Cancels and awaits any remaining stragglers cleanly so no background tasks leak.
     """
     if not items:
@@ -336,10 +391,14 @@ async def gather_proposers_with_quorum(
     eff_quorum = max(1, min(int(quorum), len(items)))
     t_start = time.monotonic()
     hard_deadline = t_start + max(1.0, float(hard_timeout_s))
+    prot_set = set(protected_keys or ())
+    prot_cap = float(hard_timeout_s) if protected_timeout_s is None else min(float(hard_timeout_s), max(1.0, float(protected_timeout_s)))
+    protected_deadline = t_start + prot_cap
     quorum_deadline: Optional[float] = None
 
     task_to_idx: dict[asyncio.Task, int] = {}
     task_to_key: dict[asyncio.Task, str] = {}
+    protected_pending: set[asyncio.Task] = set()
     results: dict[int, Tuple[str, Any]] = {}
     valid_count = 0
 
@@ -347,12 +406,19 @@ async def gather_proposers_with_quorum(
         task = asyncio.create_task(factory())
         task_to_idx[task] = idx
         task_to_key[task] = key
+        if key in prot_set:
+            protected_pending.add(task)
 
     pending: set[asyncio.Task] = set(task_to_idx.keys())
     try:
         while pending:
             now = time.monotonic()
-            active_deadline = hard_deadline if quorum_deadline is None else min(hard_deadline, quorum_deadline)
+            if quorum_deadline is None:
+                active_deadline = hard_deadline
+            elif protected_pending:
+                active_deadline = min(hard_deadline, max(quorum_deadline, protected_deadline))
+            else:
+                active_deadline = min(hard_deadline, quorum_deadline)
             rem = active_deadline - now
             if rem <= 0:
                 break
@@ -360,6 +426,7 @@ async def gather_proposers_with_quorum(
             if not done:
                 break
             for t in done:
+                protected_pending.discard(t)
                 idx = task_to_idx[t]
                 key = task_to_key[t]
                 try:

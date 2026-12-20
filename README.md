@@ -172,6 +172,7 @@ Evaluates whether MoA **increases or decreases** programming ability with object
 
 | Suite | Winning Design | Pass@1 | Δ vs. Best Single | Key Takeaway |
 |---|---|---:|---:|---|
+| **Beyond-Ceiling 4-Tier — v5 (16: AC 2722–3352, CF 2900–3500, 4 Systems Fns)** | `v5:exec-jev116-v5` | **87.5%** (14/16) | **+31.3%** vs `ds-1214@high-32k` (9/16), **+50.0%** vs `gpt-6-luna` (6/16), **+6.3%** vs v4 (13/16) | **14/14 (100%)** across T1, T2 (**all AtCoder up to Elo 3352 `abc398_g` 25/25 AC!**), and T4 (4/4 Systems Fns); 64K anti-truncation + protected specialist quorum + `glm-5.3-flash-go` #1 fallback + soft deadline budget + truth-table induction + TLE/counterexample Plan-Then-Code |
 | **Beyond-Ceiling 4-Tier — v4 (16: AC 2722–3352, CF 2900–3500, 4 Systems Fns)** | `v4:exec-jev116-v4` | **81.2%** (13/16) | **+25.0%** vs `ds-1214@high-32k` (9/16), **+43.7%** vs `gpt-6-luna` (6/16), **+6.2%** vs v3 (12/16) | **13/13 (100%)** on every task below Elo 3352 (**4/4** Systems Fns); fuzz-oracle `ADV_FIXED` + `PLAN_RESCUE` on CF 2900 + `SPEC_PRES` on Elo 3142 |
 | **Beyond-Ceiling 4-Tier — v3 (16: AC 2722–3352, CF 2900–3500, 4 Systems Fns)** | `v3:exec-jev116-v3` | **75.0%** (12/16) | **+18.8%** vs `ds-1214@high-32k` (9/16), **−18.2% OC tok** vs v2 (`614.7K` vs `751.7K`) | Beat 3-model single Oracle Union (11/16) by solving `fn:reactive_spreadsheet` (0/4 singles); solved CF 2900 `2001_E2` + CF 3100 `2046_D` |
 | **Hardest 11 — v2 Exec-Guided (8 LCB HARD + 3 ARC Div 1)** | `v2:exec-opt1-moa` & `v2:exec-jev116-top2-gpt6` | **100.0%** (11/11 true; 9/11 stock LCB*) | **+9.1%** vs `ds-1214@high-32k` (10/11), **−24.5% lat & −7.8% OC tok** vs v1 | Upgrades #1/#2/#3 fixed `3733` Jev pick, `arc192_b` 260s timeout & `arc190_a` regression |
@@ -236,7 +237,7 @@ For quick LLM-judged comparisons across `questions.jsonl`:
 
 ## Testing & Project Structure
 
-Run the full unit, security & calibration test suite (122 tests, zero network calls):
+Run the full unit, security & calibration test suite (129 tests, zero network calls):
 
 ```bash
 .venv/bin/pytest -q test_diffgate.py test_code_bench.py test_security_and_jev_router.py
@@ -248,8 +249,9 @@ Run the full unit, security & calibration test suite (122 tests, zero network ca
 | `moa.py` | Core MoA orchestration (`run_moa`, `m3judge`, `diffgate`, cached `summarize_request`) |
 | `providers.py` | Protocol-aware model registry, `x-opencode-session` routing, OpenCode Go policy guard, usage telemetry |
 | `config.py` | Production recipe, prompt styles (`code`/`essay`/`auto`), Jev & `diffgate` configuration |
-| `moa_designs.py` | Modular single-turn & agentic MoA design registry (`exec-opt1-moa`, `exec-jev116-*`, `classic-auto`) + 0600 bounded `DraftCache` |
+| `moa_designs.py` | Modular single-turn & agentic MoA design registry (`exec-jev116-v5`, `exec-opt1-v5`, `exec-jev116-v4`, `exec-opt1-moa`, `classic-auto`) + 0600 bounded `DraftCache` |
 | `code_verify.py` | Public-sample extractor & sandboxed execution verifier for Execution-Guided MoA verify-and-repair |
+| `code_adv_verify.py` | Blind test-time adversarial verification engine (self-validated brute-force fuzz oracle, empirical small-N truth-table induction, stress TLE & spec-edge probes) |
 | `code_bench.py` | Execution-verified programming benchmark CLI (Track A, Track B, compare, HTML report) |
 | `benchmarks/` | Isolated subprocess evaluators (`sandbox.py`), official dataset loaders (`datasets.py`), 12 multi-file agentic tasks & runner |
 | `scripts/render_html_report.py` / `render_ladder_html.py` | Generates self-contained editorial HTML infographics (`results/report.html`, `results/ladder_report.html`) |
@@ -258,5 +260,5 @@ Run the full unit, security & calibration test suite (122 tests, zero network ca
 | `scripts/run_qwen4_lite_cpu.sh` | Starts local CPU `llama-server` for `qwen4-35b-a3b-lite` |
 | `examples/` | Custom design templates (`custom_designs.json`) and full benchmark matrix (`live_experiment.json`) |
 | `bench.py` / `questions.jsonl` | General-QA LLM-judge combination benchmark |
-| `test_diffgate.py` / `test_code_bench.py` / `test_security_and_jev_router.py` | Automated test suite (122 tests) |
+| `test_diffgate.py` / `test_code_bench.py` / `test_security_and_jev_router.py` | Automated test suite (129 tests) |
 | `.env.example` | Environment template (copy to `.env`; `.env`, `.bench_cache/`, and `results/` are gitignored) |

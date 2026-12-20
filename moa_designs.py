@@ -173,6 +173,26 @@ class DesignSpec:
 # ---------------------------------------------------------------------------
 # Helper completion with cache + fair token accounting
 # ---------------------------------------------------------------------------
+def _effective_call_timeout(
+    base_timeout_s: Optional[float],
+    deadline_mono: Optional[float],
+    *,
+    min_required_s: float = 12.0,
+    reserve_s: float = 5.0,
+) -> Optional[float]:
+    """Return bounded timeout for an upstream LLM call, or None if soft task budget is exhausted."""
+    if base_timeout_s is not None and float(base_timeout_s) > 0:
+        base = float(base_timeout_s)
+    else:
+        base = float(os.getenv("MOA_BENCH_CALL_TIMEOUT", "110"))
+    if deadline_mono is None:
+        return base
+    rem = deadline_mono - time.monotonic() - reserve_s
+    if rem < min_required_s:
+        return None
+    return min(base, rem)
+
+
 async def _complete_cached(
     model_key: str,
     messages: List[dict],
@@ -180,6 +200,9 @@ async def _complete_cached(
     max_tokens: int,
     reasoning: Optional[str],
     cache: Optional[DraftCache] = None,
+    *,
+    call_timeout_s: Optional[float] = None,
+    deadline_mono: Optional[float] = None,
 ) -> Tuple[str, bool]:
     """Call `providers.complete` with optional disk caching.
 
@@ -205,8 +228,10 @@ async def _complete_cached(
             )
             return hit["text"], True
 
-    call_timeout = float(os.getenv("MOA_BENCH_CALL_TIMEOUT", "110"))
-    with providers.usage_scope() as sub:
+    call_timeout = _effective_call_timeout(call_timeout_s, deadline_mono, min_required_s=10.0)
+    if call_timeout is None:
+        raise asyncio.TimeoutError("soft task budget exhausted before upstream call")
+    with providers.usage_scope() as sub, providers.call_timeout_scope(call_timeout):
         text = await asyncio.wait_for(
             providers.complete(model_key, messages, temperature, eff_max_tokens, eff_reasoning),
             timeout=call_timeout,
@@ -305,15 +330,26 @@ async def _complete_with_fallbacks(
     *,
     meta: Dict[str, Any],
     stage: str,
+    call_timeout_s: Optional[float] = None,
+    deadline_mono: Optional[float] = None,
+    min_budget_s: float = 20.0,
 ) -> Tuple[str, Optional[str]]:
-    """Try `models_chain` in order (cross-provider 429/timeout/empty failover)."""
+    """Try `models_chain` in order (cross-provider 429/timeout/empty failover + soft deadline)."""
     seen: List[str] = []
     for idx, mk in enumerate(models_chain):
         if not mk or mk in seen:
             continue
         seen.append(mk)
+        eff_to = _effective_call_timeout(call_timeout_s, deadline_mono, min_required_s=min_budget_s)
+        if eff_to is None:
+            meta.setdefault("budget_exhausted_at", stage)
+            log.info("soft budget exhausted before %s (model=%s); keeping best candidate", stage, mk)
+            return "", None
         try:
-            ans, _ = await _complete_cached(mk, messages, temperature, max_tokens, reasoning, cache=None)
+            ans, _ = await _complete_cached(
+                mk, messages, temperature, max_tokens, reasoning,
+                cache=None, call_timeout_s=eff_to, deadline_mono=deadline_mono,
+            )
             if ans and ans.strip():
                 if idx > 0:
                     meta.setdefault("failovers", []).append({"stage": stage, "used": mk, "from": seen[0]})
@@ -344,19 +380,74 @@ async def _aggregate_with_verify_and_repair(
     adv_verify: bool = False,
     adv_model: Optional[str] = None,
     adv_reasoning: str = "medium",
+    adv_max_tokens: int = 6144,
     plan_code_rescue: bool = False,
+    plan_code_on_adv_defect: bool = False,
+    empirical_truth_table: bool = False,
     plan_model: Optional[str] = None,
+    plan_max_tokens: Optional[int] = None,
     peer_candidates: Optional[List[Tuple[str, str]]] = None,
     cache: Optional[DraftCache] = None,
     presynthesized_specialist: Optional[Tuple[Any, str, str]] = None,
+    call_timeout_s: Optional[float] = None,
+    deadline_mono: Optional[float] = None,
 ) -> str:
-    """Call aggregator with cross-provider failover + v3 adaptive rescue + v4 adversarial verification."""
-    agg_chain = [aggregator] + [m for m in (aggregator_fallbacks or []) if m and m != aggregator]
+    """Call aggregator with cross-provider failover + v3 adaptive rescue + v4/v5 adversarial & Plan-Then-Code."""
+    fb_chain = [m for m in (aggregator_fallbacks or []) if m]
+    agg_chain = [aggregator] + [m for m in fb_chain if m != aggregator]
+
+    def _ordered_chain(primary: str) -> List[str]:
+        """Put `primary` first, then explicit `aggregator_fallbacks` (e.g. glm-5.3-flash-go), then `aggregator`."""
+        chain: List[str] = []
+        for m in [primary, *fb_chain, aggregator]:
+            if m and m not in chain:
+                chain.append(m)
+        return chain
+
+    # Shared lazy adversarial suite builder (avoids duplicate synthesis between Phase 2 & Phase 3,
+    # honors soft deadline budget, and auto-fails-over if a model emits truncated/unparseable JSON).
+    _suite_cache: List[Any] = []
+
+    async def _get_adv_suite():
+        if _suite_cache:
+            return _suite_cache[0]
+        if not adv_verify:
+            return None
+        if _effective_call_timeout(call_timeout_s, deadline_mono, min_required_s=25.0) is None:
+            meta.setdefault("budget_exhausted_at", "adv_suite")
+            return None
+        import code_adv_verify
+        am = adv_model or aggregator
+        adv_chain = _ordered_chain(am)
+
+        async def _adv_complete(adv_msgs: List[dict]) -> str:
+            for mk in adv_chain:
+                eff_to = _effective_call_timeout(call_timeout_s, deadline_mono, min_required_s=20.0)
+                if eff_to is None:
+                    meta.setdefault("budget_exhausted_at", "adv_suite")
+                    return ""
+                try:
+                    txt, hit = await _complete_cached(
+                        mk, adv_msgs, 0.1, int(adv_max_tokens), adv_reasoning,
+                        cache=cache, call_timeout_s=eff_to, deadline_mono=deadline_mono,
+                    )
+                    meta["cache_hits"] = int(meta.get("cache_hits", 0)) + int(hit)
+                    if txt and txt.strip() and code_adv_verify._extract_json_blob(txt) is not None:
+                        return txt
+                    if txt and txt.strip():
+                        log.warning("adv_suite model %s emitted unparseable JSON; trying failover", mk)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("adv_suite model %s failed (%s)", mk, moa._safe_log(str(e), 120))
+            return ""
+
+        suite = await code_adv_verify.synthesize_adversarial_suite(prompt_text, _adv_complete)
+        _suite_cache.append(suite)
+        return suite
 
     # v4.1 Specialist-Only Sole-Passer Preservation: when a single high/max reasoning specialist
     # (e.g. deepseek-v4.1-flash@high) already passed 100% of public samples while weaker proposers
     # failed, start directly from that specialist draft (skipping destructive weaker-model rewrite!)
-    # and still run v4 adversarial verification + guarded repair on it!
+    # and still run v4/v5 adversarial verification + guarded repair on it!
     used_agg: Optional[str] = None
     if presynthesized_specialist is not None:
         spec_v, spec_ans, spec_model = presynthesized_specialist
@@ -377,7 +468,8 @@ async def _aggregate_with_verify_and_repair(
             meta["adaptive_escalated"] = True
 
         answer, used_agg = await _complete_with_fallbacks(
-            agg_chain, agg_msgs, a_temp, a_max, eff_agg_reason, meta=meta, stage="aggregate",
+            agg_chain, agg_msgs, a_temp, a_max, eff_agg_reason,
+            meta=meta, stage="aggregate", call_timeout_s=call_timeout_s, deadline_mono=deadline_mono,
         )
         if not answer:
             meta["agg_fallback"] = True
@@ -401,6 +493,9 @@ async def _aggregate_with_verify_and_repair(
     for round_idx in range(n_rounds):
         if cur_v.all_passed:
             break
+        if _effective_call_timeout(call_timeout_s, deadline_mono, min_required_s=25.0) is None:
+            meta.setdefault("budget_exhausted_at", f"repair_{round_idx + 1}")
+            break
         meta["repairs_attempted"] += 1
         ref = best_fallback[1] if (best_fallback and best_fallback[0] and best_fallback[0].score_tuple > cur_v.score_tuple) else None
 
@@ -408,7 +503,7 @@ async def _aggregate_with_verify_and_repair(
         # if Round 1 failed to pass public samples!
         is_rescue = bool(adaptive_rescue and rescue_model and round_idx >= 1 and rescue_model != used_agg)
         if is_rescue:
-            rep_chain = [rescue_model] + [m for m in agg_chain if m != rescue_model]
+            rep_chain = _ordered_chain(rescue_model)
             rep_reason = rescue_reasoning or "high"
             meta["rescue_used"] = True
         else:
@@ -425,7 +520,9 @@ async def _aggregate_with_verify_and_repair(
             is_cross_model_rescue=is_rescue,
         )
         repaired, rep_used = await _complete_with_fallbacks(
-            rep_chain, rep_msgs, a_temp, a_max, rep_reason, meta=meta, stage=f"repair_{round_idx + 1}",
+            rep_chain, rep_msgs, a_temp, a_max, rep_reason,
+            meta=meta, stage=f"repair_{round_idx + 1}",
+            call_timeout_s=call_timeout_s, deadline_mono=deadline_mono,
         )
         if not repaired:
             break
@@ -436,86 +533,117 @@ async def _aggregate_with_verify_and_repair(
             if rep_used:
                 meta["repair_model_used"] = rep_used
 
-    # v4 Phase 2: 2-Stage Plan-Then-Code Boss Rescue when all prior attempts STILL fail public samples!
+    # v4/v5 Phase 2: 2-Stage Plan-Then-Code Boss Rescue when prior attempts STILL fail public samples
+    # (in v5, also grounds Stage A with an exact small-N empirical truth table when available!).
     if plan_code_rescue and not cur_v.all_passed:
-        pm = plan_model or rescue_model or aggregator
-        plan_chain = [pm] + [m for m in agg_chain if m != pm]
-        plan_msgs = moa.build_plan_rescue_messages(messages, cur_ans, cur_v.detailed_report())
-        plan_text, plan_used = await _complete_with_fallbacks(
-            plan_chain, plan_msgs, 0.2, 12288, rescue_reasoning or "high",
-            meta=meta, stage="v4_plan",
-        )
-        if plan_text:
-            meta["v4_plan_rescue_used"] = True
-            if plan_used:
-                meta["v4_plan_model"] = plan_used
-            code_msgs = moa.build_code_from_plan_messages(messages, plan_text, cur_v.detailed_report())
-            planned_code, code_used = await _complete_with_fallbacks(
-                agg_chain, code_msgs, a_temp, a_max, rescue_reasoning or "high",
-                meta=meta, stage="v4_code_from_plan",
+        if _effective_call_timeout(call_timeout_s, deadline_mono, min_required_s=45.0) is None:
+            meta.setdefault("budget_exhausted_at", "v4_plan")
+        else:
+            tt_phase2 = ""
+            if empirical_truth_table and adv_verify:
+                suite_p2 = await _get_adv_suite()
+                if suite_p2 is not None and suite_p2.brute_validated:
+                    import code_adv_verify
+                    tt_phase2 = await asyncio.to_thread(
+                        code_adv_verify.build_empirical_truth_table, suite_p2, cur_ans,
+                    )
+                    if tt_phase2:
+                        meta["v5_truth_table_used"] = True
+                        meta["v5_truth_table_chars"] = len(tt_phase2)
+            pm = plan_model or rescue_model or aggregator
+            plan_chain = _ordered_chain(pm)
+            plan_msgs = moa.build_plan_rescue_messages(
+                messages, cur_ans, cur_v.detailed_report(),
+                empirical_truth_table=tt_phase2, rescue_reason="sample_failure",
             )
-            if planned_code:
-                plan_v = await asyncio.to_thread(code_verify.verify_candidate_on_samples, planned_code, prompt_text)
-                if plan_v.score_tuple > cur_v.score_tuple:
-                    cur_ans, cur_v = planned_code, plan_v
-                    meta["agg_sample_summary"] = cur_v.summary_line()
-                    meta["v4_plan_improved"] = True
-                    if code_used:
-                        meta["repair_model_used"] = code_used
+            plan_mt = int(plan_max_tokens) if plan_max_tokens else (max(12288, a_max) if plan_code_on_adv_defect else max(12288, min(16384, a_max)))
+            plan_text, plan_used = await _complete_with_fallbacks(
+                plan_chain, plan_msgs, 0.2, plan_mt, rescue_reasoning or "high",
+                meta=meta, stage="v4_plan", call_timeout_s=call_timeout_s, deadline_mono=deadline_mono,
+            )
+            if plan_text:
+                meta["v4_plan_rescue_used"] = True
+                if plan_used:
+                    meta["v4_plan_model"] = plan_used
+                code_msgs = moa.build_code_from_plan_messages(
+                    messages, plan_text, cur_v.detailed_report(),
+                    empirical_truth_table=tt_phase2,
+                )
+                planned_code, code_used = await _complete_with_fallbacks(
+                    agg_chain, code_msgs, a_temp, a_max, rescue_reasoning or "high",
+                    meta=meta, stage="v4_code_from_plan",
+                    call_timeout_s=call_timeout_s, deadline_mono=deadline_mono,
+                )
+                if planned_code:
+                    plan_v = await asyncio.to_thread(code_verify.verify_candidate_on_samples, planned_code, prompt_text)
+                    if plan_v.score_tuple > cur_v.score_tuple:
+                        cur_ans, cur_v = planned_code, plan_v
+                        meta["agg_sample_summary"] = cur_v.summary_line()
+                        meta["v4_plan_improved"] = True
+                        if code_used:
+                            meta["repair_model_used"] = code_used
 
     # Monotonic rollback before adversarial phase if a proposer still beat synthesis on official samples
     if best_fallback and best_fallback[0] is not None and best_fallback[0].score_tuple > cur_v.score_tuple:
         meta["agg_reverted_to_best_proposer"] = True
         cur_ans, cur_v = best_fallback[1], best_fallback[0]
 
-    # v4 Phase 3: Blind Test-Time Adversarial Verification + Guarded Monotonic Repair
-    # Runs ONLY when candidate already passes 100% of official public samples, to catch hidden
-    # edge cases (e.g. missing \n escape, Elo 3352 parity corner, or max-N TLE) without ever
-    # regressing official public samples!
+    # v4/v5 Phase 3: Blind Test-Time Adversarial Verification + Truth-Table Induction (#2)
+    # + Guarded Monotonic Repair + Plan-Then-Code Escalation on Stress TLE / Counterexample (#5).
     if adv_verify and cur_v.all_passed and cur_v.samples_total > 0:
         import code_adv_verify
-        am = adv_model or aggregator
-        adv_chain = [am] + [m for m in agg_chain if m != am]
-
-        async def _adv_complete(adv_msgs: List[dict]) -> str:
-            for mk in adv_chain:
-                try:
-                    txt, hit = await _complete_cached(mk, adv_msgs, 0.1, 6144, adv_reasoning, cache=cache)
-                    meta["cache_hits"] = int(meta.get("cache_hits", 0)) + int(hit)
-                    if txt and txt.strip():
-                        return txt
-                except Exception as e:  # noqa: BLE001
-                    log.warning("adv_suite model %s failed (%s)", mk, moa._safe_log(str(e), 120))
-            return ""
-
-        suite = await code_adv_verify.synthesize_adversarial_suite(prompt_text, _adv_complete)
-        if suite.mode != "none":
+        suite = await _get_adv_suite()
+        if suite is not None and suite.mode != "none":
             audit = await asyncio.to_thread(
                 code_adv_verify.run_adversarial_audit,
                 cur_ans,
                 suite,
                 peer_candidates=peer_candidates,
             )
+            # v5 #5: treat slow public sample (>1.5s) as an objective TLE signal even if stress_gen was empty
+            if plan_code_on_adv_defect and cur_v.max_sample_ms >= 1500.0 and not audit.has_stress_tle:
+                audit.hard_failures.append(
+                    f"[Public Sample SLOW_SAMPLE] Passed tiny public sample in {cur_v.max_sample_ms:.0f}ms "
+                    f"(extreme TLE risk on max constraints). Replace with asymptotically faster algorithm!"
+                )
             meta["adv_summary"] = audit.summary_line()
             meta["adv_oracle_validated"] = audit.oracle_validated
             meta["adv_defects_found"] = audit.has_actionable_defect
             if audit.has_actionable_defect:
-                # Up to 2 rounds on high-confidence defects (validated counterexample / hard crash / TLE),
-                # escalating round 2 to `rescue_model` (different model family) if round 1 didn't resolve it!
-                adv_rounds = 2 if audit.has_high_confidence_defect else 1
                 cur_audit = audit
+                tt_str = ""
+                if empirical_truth_table and suite.brute_validated:
+                    tt_str = await asyncio.to_thread(
+                        code_adv_verify.build_empirical_truth_table,
+                        suite,
+                        cur_ans,
+                        priority_inputs=cur_audit.counterexample_inputs,
+                    )
+                    if tt_str:
+                        meta["v5_truth_table_used"] = True
+                        meta["v5_truth_table_chars"] = len(tt_str)
+
+                # When `plan_code_on_adv_defect` is enabled (#5), run 1 direct truth-table-grounded
+                # adversarial patch first; if a high-confidence stress TLE / oracle counterexample /
+                # crash STILL persists, escalate directly to 2-Stage Plan-Then-Code instead of a 2nd blind patch!
+                adv_rounds = 1 if plan_code_on_adv_defect else (2 if cur_audit.has_high_confidence_defect else 1)
                 for adv_r in range(adv_rounds):
                     if not cur_audit.has_actionable_defect:
                         break
+                    if _effective_call_timeout(call_timeout_s, deadline_mono, min_required_s=25.0) is None:
+                        meta.setdefault("budget_exhausted_at", f"v4_adv_repair_{adv_r + 1}")
+                        break
                     is_adv_rescue = bool(adv_r >= 1 and rescue_model and rescue_model != aggregator)
-                    rep_chain = ([rescue_model] + [m for m in agg_chain if m != rescue_model]) if is_adv_rescue else agg_chain
+                    rep_chain = _ordered_chain(rescue_model) if is_adv_rescue else agg_chain
                     adv_rep_reason = (rescue_reasoning or "high") if cur_audit.has_high_confidence_defect else a_reason
                     adv_rep_msgs = moa.build_adversarial_repair_messages(
                         messages, cur_ans, cur_audit.detailed_report(),
+                        empirical_truth_table=tt_str,
                     )
                     adv_repaired, adv_used = await _complete_with_fallbacks(
                         rep_chain, adv_rep_msgs, a_temp, a_max, adv_rep_reason,
                         meta=meta, stage=f"v4_adv_repair_{adv_r + 1}",
+                        call_timeout_s=call_timeout_s, deadline_mono=deadline_mono,
                     )
                     meta["adv_repairs_attempted"] = int(meta.get("adv_repairs_attempted", 0)) + 1
                     if not adv_repaired:
@@ -542,6 +670,77 @@ async def _aggregate_with_verify_and_repair(
                             meta.setdefault("adv_repair_accepted", False)
                     else:
                         meta["adv_repair_rejected_pub_regression"] = True
+
+                # v5 #5: Escalate persistent stress TLE / validated oracle counterexample / hard crash
+                # to 2-Stage Plan-Then-Code Boss Rescue (with updated small-N truth table)!
+                if plan_code_rescue and plan_code_on_adv_defect and cur_audit.needs_plan_escalation:
+                    if _effective_call_timeout(call_timeout_s, deadline_mono, min_required_s=45.0) is None:
+                        meta.setdefault("budget_exhausted_at", "v5_adv_plan")
+                    else:
+                        if empirical_truth_table and suite.brute_validated:
+                            tt_str = await asyncio.to_thread(
+                                code_adv_verify.build_empirical_truth_table,
+                                suite,
+                                cur_ans,
+                                priority_inputs=cur_audit.counterexample_inputs,
+                            )
+                            if tt_str:
+                                meta["v5_truth_table_used"] = True
+                                meta["v5_truth_table_chars"] = len(tt_str)
+
+                        esc_reason = (
+                            "stress_tle" if cur_audit.has_stress_tle
+                            else ("oracle_counterexample" if cur_audit.has_oracle_counterexample else "sample_failure")
+                        )
+                        pm = plan_model or rescue_model or aggregator
+                        plan_chain = _ordered_chain(pm)
+                        plan_msgs = moa.build_plan_rescue_messages(
+                            messages, cur_ans, cur_audit.detailed_report(),
+                            empirical_truth_table=tt_str, rescue_reason=esc_reason,
+                        )
+                        plan_mt = int(plan_max_tokens) if plan_max_tokens else max(12288, a_max)
+                        plan_text, plan_used = await _complete_with_fallbacks(
+                            plan_chain, plan_msgs, 0.2, plan_mt, rescue_reasoning or "high",
+                            meta=meta, stage="v5_adv_plan",
+                            call_timeout_s=call_timeout_s, deadline_mono=deadline_mono,
+                        )
+                        if plan_text:
+                            meta["v5_adv_plan_rescue_used"] = True
+                            meta["v5_adv_plan_reason"] = esc_reason
+                            if plan_used:
+                                meta["v5_adv_plan_model"] = plan_used
+                            code_msgs = moa.build_code_from_plan_messages(
+                                messages, plan_text, cur_audit.detailed_report(),
+                                empirical_truth_table=tt_str,
+                            )
+                            planned_code, code_used = await _complete_with_fallbacks(
+                                agg_chain, code_msgs, a_temp, a_max, rescue_reasoning or "high",
+                                meta=meta, stage="v5_adv_code_from_plan",
+                                call_timeout_s=call_timeout_s, deadline_mono=deadline_mono,
+                            )
+                            if planned_code:
+                                pub_check = await asyncio.to_thread(
+                                    code_verify.verify_candidate_on_samples, planned_code, prompt_text,
+                                )
+                                if pub_check.all_passed:
+                                    plan_audit = await asyncio.to_thread(
+                                        code_adv_verify.run_adversarial_audit,
+                                        planned_code,
+                                        suite,
+                                        peer_candidates=peer_candidates,
+                                    )
+                                    if plan_audit.rank_tuple > cur_audit.rank_tuple:
+                                        cur_ans, cur_v, cur_audit = planned_code, pub_check, plan_audit
+                                        meta["v5_adv_plan_improved"] = True
+                                        meta["adv_repair_accepted"] = True
+                                        meta["adv_summary_after"] = plan_audit.summary_line()
+                                        if code_used:
+                                            meta["adv_repair_model"] = code_used
+                                    else:
+                                        meta["v5_adv_plan_improved"] = False
+                                else:
+                                    meta["v5_adv_plan_improved"] = False
+                                    meta["adv_repair_rejected_pub_regression"] = True
 
     return cur_ans
 
@@ -674,6 +873,13 @@ async def run_single_turn_design(
     p = spec.params
     kind = spec.kind
     meta: Dict[str, Any] = {"design": spec.name, "kind": kind, "cache_hits": 0}
+    task_budget_raw = p.get("task_budget_s")
+    deadline_mono: Optional[float] = (
+        time.monotonic() + max(30.0, float(task_budget_raw))
+        if task_budget_raw is not None else None
+    )
+    call_to_raw = p.get("call_timeout_s")
+    call_timeout_s: Optional[float] = float(call_to_raw) if call_to_raw is not None else None
 
     with providers.policy_enforced_scope(True):
         if kind == "single":
@@ -721,6 +927,14 @@ async def run_single_turn_design(
             has_high = any((per_model_r.get(m, p_reason) or "").lower() in ("high", "max") for m in proposers)
             min_wait_s = float(p.get("quorum_min_wait_s", config.PROPOSER_MIN_WAIT_HIGH if has_high else 0.0))
             hard_to_s = float(p.get("proposer_timeout_s", float(os.getenv("MOA_BENCH_CALL_TIMEOUT", str(config.PROPOSER_TIMEOUT)))))
+            if deadline_mono is not None:
+                rem_p = max(30.0, (deadline_mono - time.monotonic()) * 0.55)
+                hard_to_s = min(hard_to_s, rem_p)
+            protected_keys = (
+                [m for m in proposers if (per_model_r.get(m, p_reason) or "").lower() in ("high", "max")]
+                if bool(p.get("protect_specialists", False)) else []
+            )
+            prot_to_s = float(p.get("protected_timeout_s", hard_to_s)) if protected_keys else None
 
             cur_msgs = messages
             named_proposals: List[Tuple[str, str]] = []
@@ -730,7 +944,10 @@ async def run_single_turn_design(
                         use_cache = cache if l_idx == 0 else None
                         mr = per_model_r.get(m, p_reason)
                         mmt = int(per_model_mt.get(m, p_max))
-                        txt, hit = await _complete_cached(m, inp_msgs, p_temp, mmt, mr, cache=use_cache)
+                        txt, hit = await _complete_cached(
+                            m, inp_msgs, p_temp, mmt, mr, cache=use_cache,
+                            call_timeout_s=hard_to_s, deadline_mono=deadline_mono,
+                        )
                         return m, txt, hit
                     except Exception as e:  # noqa: BLE001
                         log.warning("design %s proposer %s failed: %s", spec.name, m, e)
@@ -744,6 +961,8 @@ async def run_single_turn_design(
                         grace_s=grace_s,
                         min_wait_s=min_wait_s,
                         hard_timeout_s=hard_to_s,
+                        protected_keys=protected_keys,
+                        protected_timeout_s=prot_to_s,
                     )
                     res = [v for _, v in gathered if isinstance(v, tuple) and len(v) == 3]
                 else:
@@ -830,11 +1049,17 @@ async def run_single_turn_design(
                 adv_verify=bool(p.get("adv_verify", False)),
                 adv_model=p.get("adv_model"),
                 adv_reasoning=str(p.get("adv_reasoning", "medium")),
+                adv_max_tokens=int(p.get("adv_max_tokens", 6144)),
                 plan_code_rescue=bool(p.get("plan_code_rescue", False)),
+                plan_code_on_adv_defect=bool(p.get("plan_code_on_adv_defect", False)),
+                empirical_truth_table=bool(p.get("empirical_truth_table", False)),
                 plan_model=p.get("plan_model"),
+                plan_max_tokens=p.get("plan_max_tokens"),
                 peer_candidates=[(m, txt) for (m, txt) in named_proposals],
                 cache=cache,
                 presynthesized_specialist=spec_sole,
+                call_timeout_s=call_timeout_s,
+                deadline_mono=deadline_mono,
             )
             return text, meta
 
@@ -889,12 +1114,23 @@ async def run_single_turn_design(
             grace_s = float(p.get("quorum_grace_s", config.PROPOSER_GRACE_SECONDS))
             min_wait_s = float(p.get("quorum_min_wait_s", config.PROPOSER_MIN_WAIT_HIGH if has_high else 0.0))
             hard_to_s = float(p.get("proposer_timeout_s", float(os.getenv("MOA_BENCH_CALL_TIMEOUT", str(config.PROPOSER_TIMEOUT)))))
+            if deadline_mono is not None:
+                rem_p = max(30.0, (deadline_mono - time.monotonic()) * 0.55)
+                hard_to_s = min(hard_to_s, rem_p)
+            protected_keys = (
+                [m for m in proposers if (per_model_r.get(m, p_reason) or "").lower() in ("high", "max")]
+                if bool(p.get("protect_specialists", False)) else []
+            )
+            prot_to_s = float(p.get("protected_timeout_s", hard_to_s)) if protected_keys else None
 
             async def _run_p(m: str):
                 try:
                     r = per_model_r.get(m, p_reason)
                     mmt = int(per_model_mt.get(m, p_max))
-                    txt, hit = await _complete_cached(m, messages, p_temp, mmt, r, cache=cache)
+                    txt, hit = await _complete_cached(
+                        m, messages, p_temp, mmt, r, cache=cache,
+                        call_timeout_s=hard_to_s, deadline_mono=deadline_mono,
+                    )
                     return m, txt, hit
                 except Exception as e:  # noqa: BLE001
                     log.warning("design %s proposer %s failed: %s", spec.name, m, e)
@@ -908,6 +1144,8 @@ async def run_single_turn_design(
                     grace_s=grace_s,
                     min_wait_s=min_wait_s,
                     hard_timeout_s=hard_to_s,
+                    protected_keys=protected_keys,
+                    protected_timeout_s=prot_to_s,
                 )
                 res = [v for _, v in gathered if isinstance(v, tuple) and len(v) == 3]
             else:
@@ -1017,11 +1255,17 @@ async def run_single_turn_design(
                 adv_verify=bool(p.get("adv_verify", False)),
                 adv_model=p.get("adv_model"),
                 adv_reasoning=str(p.get("adv_reasoning", "medium")),
+                adv_max_tokens=int(p.get("adv_max_tokens", 6144)),
                 plan_code_rescue=bool(p.get("plan_code_rescue", False)),
+                plan_code_on_adv_defect=bool(p.get("plan_code_on_adv_defect", False)),
+                empirical_truth_table=bool(p.get("empirical_truth_table", False)),
                 plan_model=p.get("plan_model"),
+                plan_max_tokens=p.get("plan_max_tokens"),
                 peer_candidates=top_cands,
                 cache=cache,
                 presynthesized_specialist=spec_sole_jev,
+                call_timeout_s=call_timeout_s,
+                deadline_mono=deadline_mono,
             )
             return text, meta
 
@@ -1657,6 +1901,109 @@ def build_default_designs() -> Dict[str, DesignSpec]:
                 "quorum": 2,
                 "quorum_grace_s": 25.0,
                 "quorum_min_wait_s": 95.0,
+            },
+        ),
+        DesignSpec(
+            name="exec-opt1-v5",
+            kind="classic_code",
+            description="MoA v5 Option 1: v4 + 64K Anti-Truncation & GLM-5.3-Flash-Go Fallback + Graceful Deadline Budget & Protected Specialist Quorum (#1) + Empirical Truth-Table Induction (#2) + TLE/Counterexample Plan-Then-Code Escalation (#5)",
+            params={
+                "proposers": ["gpt-6-luna", "glm-5.3-flash-go", "deepseek-v4.1-flash"],
+                "per_model_reasoning": {
+                    "gpt-6-luna": "minimal",
+                    "glm-5.3-flash-go": "minimal",
+                    "deepseek-v4.1-flash": "high",
+                },
+                "per_model_max_tokens": {
+                    "gpt-6-luna": 65536,
+                    "glm-5.3-flash-go": 65536,
+                    "deepseek-v4.1-flash": 65536,
+                },
+                "aggregator": "gpt-6-luna",
+                "aggregator_fallbacks": ["glm-5.3-flash-go", "deepseek-v4.1-flash", "minimax-m4-oai"],
+                "rescue_model": "deepseek-v4.1-flash",
+                "rescue_reasoning": "high",
+                "adv_verify": True,
+                "adv_model": "gpt-6-luna",
+                "adv_reasoning": "medium",
+                "adv_max_tokens": 32768,
+                "empirical_truth_table": True,
+                "plan_code_rescue": True,
+                "plan_code_on_adv_defect": True,
+                "plan_model": "deepseek-v4.1-flash",
+                "plan_max_tokens": 65536,
+                "proposer_reasoning": "minimal",
+                "proposer_temp": 0.2,
+                "proposer_max_tokens": 32768,
+                "agg_reasoning": "medium",
+                "agg_max_tokens": 65536,
+                "prompt_version": "v3",
+                "exec_verify": True,
+                "sole_passer_passthrough": False,
+                "specialist_sole_passer": True,
+                "adaptive_rescue": True,
+                "repair_rounds": 1,
+                "use_quorum": True,
+                "quorum": 2,
+                "quorum_grace_s": 25.0,
+                "quorum_min_wait_s": 95.0,
+                "protect_specialists": True,
+                "proposer_timeout_s": 420.0,
+                "call_timeout_s": 420.0,
+                "task_budget_s": 960.0,
+                "layers": 1,
+            },
+        ),
+        DesignSpec(
+            name="exec-jev116-v5",
+            kind="jev_top2_agg",
+            description="MoA v5 Jev 1.16.0 Top-2: v4 + 64K Anti-Truncation & GLM-5.3-Flash-Go Fallback + Graceful Deadline Budget & Protected Specialist Quorum (#1) + Empirical Truth-Table Induction (#2) + TLE/Counterexample Plan-Then-Code Escalation (#5)",
+            params={
+                "proposers": ["gpt-6-luna", "minimax-m4-oai", "glm-5.3-flash-go", "deepseek-v4.1-flash"],
+                "per_model_reasoning": {
+                    "gpt-6-luna": "medium",
+                    "minimax-m4-oai": "medium",
+                    "glm-5.3-flash-go": "medium",
+                    "deepseek-v4.1-flash": "high",
+                },
+                "per_model_max_tokens": {
+                    "gpt-6-luna": 65536,
+                    "minimax-m4-oai": 32768,
+                    "glm-5.3-flash-go": 65536,
+                    "deepseek-v4.1-flash": 65536,
+                },
+                "aggregator": "gpt-6-luna",
+                "aggregator_fallbacks": ["glm-5.3-flash-go", "deepseek-v4.1-flash", "minimax-m4-oai"],
+                "rescue_model": "deepseek-v4.1-flash",
+                "rescue_reasoning": "high",
+                "adv_verify": True,
+                "adv_model": "gpt-6-luna",
+                "adv_reasoning": "medium",
+                "adv_max_tokens": 32768,
+                "empirical_truth_table": True,
+                "plan_code_rescue": True,
+                "plan_code_on_adv_defect": True,
+                "plan_model": "deepseek-v4.1-flash",
+                "plan_max_tokens": 65536,
+                "proposer_temp": 0.2,
+                "proposer_max_tokens": 32768,
+                "agg_reasoning": "medium",
+                "agg_max_tokens": 65536,
+                "prompt_version": "v3",
+                "jev_model": "jev-1.16.0",
+                "exec_verify": True,
+                "sole_passer_passthrough": False,
+                "specialist_sole_passer": True,
+                "adaptive_rescue": True,
+                "repair_rounds": 1,
+                "use_quorum": True,
+                "quorum": 2,
+                "quorum_grace_s": 25.0,
+                "quorum_min_wait_s": 95.0,
+                "protect_specialists": True,
+                "proposer_timeout_s": 420.0,
+                "call_timeout_s": 420.0,
+                "task_budget_s": 960.0,
             },
         ),
         DesignSpec(

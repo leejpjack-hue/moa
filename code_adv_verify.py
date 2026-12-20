@@ -56,8 +56,9 @@ _STDIN_ADV_SYSTEM = (
     '  "small_inputs": ["<8 to 10 diverse, strictly valid TINY stdin inputs covering edge cases NOT in samples: '
     'N=1, N=2, disconnected graphs, isolated nodes, parity corners, all-zero, ties, minimal/maximal small values>"],\n'
     '  "small_fuzz_gen_code": "<optional short Python 3 script using random.Random(42) that prints 30 diverse '
-    'strictly-valid TINY inputs (e.g. N=1..8, including sparse/disconnected/isolated/corner cases) separated by '
-    'the exact delimiter line ===CASE=== so the harness can fuzz-test against brute_code in <1s>",\n'
+    'strictly-valid TINY inputs (e.g. N=1..8, systematically covering disconnected components of sizes 1/2/3/4, '
+    'isolated vs non-trivial odd/even components, sparse/dense, parity & small-parameter corners) separated by '
+    'the exact delimiter line ===CASE=== so the harness can fuzz-test and build a truth table against brute_code in <1s>",\n'
     '  "stress_gen_code": "<optional short Python 3 script that prints ONE strictly valid large/max-constraint '
     'stdin input (completing generation in <0.5s) to expose O(N^3)/exponential TLEs; empty string if N is tiny>"\n'
     "}\n"
@@ -111,6 +112,7 @@ class AdversarialAudit:
     passed_probes: int = 0
     hard_failures: List[str] = dataclasses.field(default_factory=list)
     oracle_counterexamples: List[str] = dataclasses.field(default_factory=list)
+    counterexample_inputs: List[str] = dataclasses.field(default_factory=list)
     soft_failures: List[str] = dataclasses.field(default_factory=list)
     diff_disagreements: List[str] = dataclasses.field(default_factory=list)
 
@@ -126,6 +128,18 @@ class AdversarialAudit:
     @property
     def has_high_confidence_defect(self) -> bool:
         return bool(self.hard_failures or self.oracle_counterexamples or self.diff_disagreements)
+
+    @property
+    def has_stress_tle(self) -> bool:
+        return any("TIMEOUT" in h or "Max-Constraint Stress" in h for h in self.hard_failures)
+
+    @property
+    def has_oracle_counterexample(self) -> bool:
+        return bool(self.oracle_counterexamples)
+
+    @property
+    def needs_plan_escalation(self) -> bool:
+        return bool(self.has_stress_tle or self.has_oracle_counterexample or self.hard_failures)
 
     @property
     def rank_tuple(self) -> Tuple[int, int, int, int]:
@@ -383,6 +397,7 @@ def _audit_stdin(
 ) -> AdversarialAudit:
     hard: List[str] = []
     cex: List[str] = []
+    cex_inputs: List[str] = []
     diffs: List[str] = []
     total = 0
     passed = 0
@@ -435,6 +450,7 @@ def _audit_stdin(
             if sandbox._outputs_match_stdin(out, oracle_out):
                 passed += 1
             else:
+                cex_inputs.append(inp)
                 cex.append(
                     f"[Small Edge #{idx}] Input:\n{inp[:200]}\n"
                     f"Validated Brute-Force Expected:\n{oracle_out.strip()[:180]}\n"
@@ -488,8 +504,122 @@ def _audit_stdin(
         passed_probes=passed,
         hard_failures=hard,
         oracle_counterexamples=cex,
+        counterexample_inputs=cex_inputs,
         diff_disagreements=diffs,
     )
+
+
+def _compact_io(text: str, max_len: int = 120) -> str:
+    lines = [ln.strip() for ln in (text or "").strip().splitlines() if ln.strip()]
+    joined = " ; ".join(lines)
+    if len(joined) > max_len:
+        return joined[: max_len - 3].rstrip() + "..."
+    return joined
+
+
+def build_empirical_truth_table(
+    suite: AdversarialSuite,
+    candidate_raw: Optional[str] = None,
+    *,
+    priority_inputs: Optional[List[str]] = None,
+    max_cases: int = 24,
+    per_case_timeout: float = 1.5,
+    max_wall_s: float = 8.0,
+    max_chars: int = 3600,
+) -> str:
+    """Build a compact small-N ground-truth table using a self-validated brute-force oracle.
+
+    Strictly requires `suite.brute_validated` (passed 100% of small official public samples),
+    eliminating hallucinated labels. When `candidate_raw` is provided, annotates every row
+    with `[OK]` vs `[WRONG: got X]` so the theorem-discovery / repair stage sees the exact
+    structural boundary separating passing vs failing cases.
+    """
+    if suite.mode != "stdin" or not suite.brute_validated or not suite.brute_code:
+        return ""
+
+    cand_code = ""
+    if candidate_raw:
+        extracted = sandbox.extract_python_code(candidate_raw)
+        if extracted and extracted.strip():
+            try:
+                ast.parse(extracted)
+                cand_code = extracted
+            except SyntaxError:
+                cand_code = ""
+
+    ordered: List[str] = []
+    seen = set()
+    for inp in (priority_inputs or []):
+        norm = inp.replace("\r\n", "\n").strip() + "\n"
+        if norm.strip() and norm not in seen:
+            seen.add(norm)
+            ordered.append(norm)
+    for inp in sorted(suite.small_inputs, key=lambda s: (len(s), s)):
+        norm = inp.replace("\r\n", "\n").strip() + "\n"
+        if norm.strip() and norm not in seen:
+            seen.add(norm)
+            ordered.append(norm)
+            if len(ordered) >= max_cases:
+                break
+
+    if not ordered:
+        return ""
+
+    t_start = time.monotonic()
+    wrong_rows: List[str] = []
+    ok_rows: List[str] = []
+    neutral_rows: List[str] = []
+
+    for inp in ordered:
+        if time.monotonic() - t_start > max_wall_s:
+            break
+        b_rc, b_out, _b_err, b_to = sandbox.run_python_script(
+            suite.brute_code, stdin_data=inp, timeout=per_case_timeout,
+        )
+        if b_to or b_rc != 0 or not b_out.strip():
+            continue
+
+        inp_s = _compact_io(inp, 110)
+        exp_s = _compact_io(b_out, 60)
+
+        if cand_code:
+            c_rc, c_out, _c_err, c_to = sandbox.run_python_script(
+                cand_code, stdin_data=inp, timeout=per_case_timeout,
+            )
+            if c_to:
+                wrong_rows.append(f"- INPUT({inp_s}) => EXACT={exp_s} | [WRONG: TIMEOUT]")
+            elif c_rc != 0:
+                wrong_rows.append(f"- INPUT({inp_s}) => EXACT={exp_s} | [WRONG: CRASH rc={c_rc}]")
+            elif sandbox._outputs_match_stdin(c_out, b_out):
+                ok_rows.append(f"- INPUT({inp_s}) => EXACT={exp_s} | [OK]")
+            else:
+                got_s = _compact_io(c_out, 60) or "<empty>"
+                wrong_rows.append(f"- INPUT({inp_s}) => EXACT={exp_s} | [WRONG: got={got_s}]")
+        else:
+            neutral_rows.append(f"- INPUT({inp_s}) => EXACT={exp_s}")
+
+    if not (wrong_rows or ok_rows or neutral_rows):
+        return ""
+
+    header = (
+        f"Self-validated brute-force oracle ground truth ({suite.brute_validation_note}). "
+        f"Format: lines separated by ';'."
+    )
+    lines = [header]
+    if wrong_rows:
+        lines.append(f"FAILING CASES ({len(wrong_rows)} — current hypothesis FALSIFIED here):")
+        lines.extend(wrong_rows[:14])
+    if ok_rows:
+        lines.append(f"PASSING CASES ({len(ok_rows)} — contrast against failing cases to find exact invariant):")
+        lines.extend(ok_rows[:12])
+    if neutral_rows:
+        lines.append(f"EXACT SMALL-N CASES ({len(neutral_rows)}):")
+        lines.extend(neutral_rows[:max_cases])
+
+    table = "\n".join(lines)
+    if len(table) > max_chars:
+        table = table[: max_chars - 28].rstrip() + "\n...[truth table truncated]"
+    return table
 
 
 def _audit_assert(

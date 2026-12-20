@@ -54,6 +54,9 @@ _USAGE_LEDGER_VAR: contextvars.ContextVar[Optional[dict]] = contextvars.ContextV
 _SESSION_ID_VAR: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "moa_opencode_session", default=None
 )
+_CALL_TIMEOUT_VAR: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "moa_call_timeout", default=None
+)
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
@@ -286,6 +289,17 @@ def session_scope(session_id: Optional[str] = None) -> Iterator[str]:
         _SESSION_ID_VAR.reset(token)
 
 
+@contextlib.contextmanager
+def call_timeout_scope(timeout_s: Optional[float]) -> Iterator[None]:
+    """Override per-call HTTP timeout for upstream OpenAI/Anthropic completions in this scope."""
+    val = float(timeout_s) if (timeout_s is not None and float(timeout_s) > 0) else None
+    token = _CALL_TIMEOUT_VAR.set(val)
+    try:
+        yield
+    finally:
+        _CALL_TIMEOUT_VAR.reset(token)
+
+
 def _opencode_headers(provider: str) -> Dict[str, str]:
     """Required per-conversation routing header for OpenCode Go."""
     if provider != "opencode":
@@ -388,6 +402,13 @@ def _coerce_temperature(model_key: str, temperature: Optional[float]) -> Optiona
 def _is_temp_rejected(err: Exception) -> bool:
     msg = str(err).lower()
     return "temperature" in msg and ("only 1" in msg or "invalid temperature" in msg)
+
+
+def _is_max_tokens_rejected(err: Exception) -> bool:
+    msg = str(err).lower()
+    return ("max_tokens" in msg or "max_completion_tokens" in msg) and any(
+        k in msg for k in ("exceed", "maximum", "limit", "too large", "invalid", "must be", "range")
+    )
 
 
 def _apply_locked_temperature(model_key: str, payload: dict) -> dict:
@@ -531,7 +552,11 @@ async def _anthropic_complete(provider: str, model_id: str, messages: List[dict]
         "x-api-key": token,  # single Anthropic-standard auth header
     }
     t0 = time.perf_counter()
-    r = await _http_client().post(f"{p['base_url']}/v1/messages", json=payload, headers=headers)
+    eff_timeout = _CALL_TIMEOUT_VAR.get()
+    post_kwargs = {"json": payload, "headers": headers}
+    if eff_timeout is not None:
+        post_kwargs["timeout"] = eff_timeout
+    r = await _http_client().post(f"{p['base_url']}/v1/messages", **post_kwargs)
     r.raise_for_status()
     data = r.json()
     u = data.get("usage") or {}
@@ -614,6 +639,9 @@ async def complete(model_key: str, messages: List[dict], temperature: float,
     extra = _openai_reasoning_extra(reasoning)
     extra_headers = _opencode_headers(provider)
     kwargs = dict(model=model_id, messages=messages, temperature=temperature, max_tokens=max_tokens)
+    eff_timeout = _CALL_TIMEOUT_VAR.get()
+    if eff_timeout is not None:
+        kwargs["timeout"] = eff_timeout
     if extra_headers:
         kwargs["extra_headers"] = extra_headers
     t0 = time.perf_counter()
@@ -627,6 +655,13 @@ async def complete(model_key: str, messages: List[dict], temperature: float,
             resp = await client.chat.completions.create(
                 **kwargs, **({"extra_body": extra} if extra else {}),
             )
+        elif _is_max_tokens_rejected(e) and max_tokens > 16384:
+            fallback_mt = min(max_tokens // 2, 32768)
+            log.warning("model %s rejected max_tokens=%d; retrying with %d", model_key, max_tokens, fallback_mt)
+            kwargs["max_tokens"] = fallback_mt
+            resp = await client.chat.completions.create(
+                **kwargs, **({"extra_body": extra} if extra else {}),
+            )
         elif extra:
             # provider rejected the thinking flag — retry plain
             resp = await client.chat.completions.create(**kwargs)
@@ -634,7 +669,15 @@ async def complete(model_key: str, messages: List[dict], temperature: float,
             raise
     pt, ct, tt = _extract_openai_usage(getattr(resp, "usage", None))
     record_llm_usage(model_key, provider, pt, ct, tt, time.perf_counter() - t0)
-    return (resp.choices[0].message.content or "").strip()
+    choice0 = resp.choices[0]
+    content = (choice0.message.content or "").strip()
+    finish_reason = getattr(choice0, "finish_reason", None)
+    if not content and finish_reason == "length":
+        log.warning(
+            "max_tokens truncation with empty content: model=%s max_tokens=%d completion_tokens=%d",
+            model_key, kwargs.get("max_tokens", max_tokens), ct,
+        )
+    return content
 
 
 async def stream(model_key: str, messages: List[dict], temperature: float,

@@ -16,7 +16,7 @@ load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 _raw_proposers = os.getenv("MOA_PROPOSERS", "gpt-6-luna,glm-5.3-flash-go,deepseek-v4.1-flash")
 PROPOSERS = [p.strip() for p in _raw_proposers.split(",") if p.strip()]
 AGGREGATOR = os.getenv("MOA_AGGREGATOR", "gpt-6-luna")
-_raw_agg_fallbacks = os.getenv("MOA_AGGREGATOR_FALLBACKS", "minimax-m4-oai,minimax-m3-oai")
+_raw_agg_fallbacks = os.getenv("MOA_AGGREGATOR_FALLBACKS", "glm-5.3-flash-go,minimax-m4-oai,minimax-m3-oai")
 AGGREGATOR_FALLBACKS = [m.strip() for m in _raw_agg_fallbacks.split(",") if m.strip()]
 
 # Proposer layers before final aggregation (1 = simplest, 2 = extra refinement).

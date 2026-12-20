@@ -720,5 +720,265 @@ def test_v4_adversarial_verification_self_validated_oracle_and_plan_rescue(monke
         bad_v4.validate_policy()
 
 
+def test_v5_protected_quorum_and_call_timeout_scope():
+    """MoA v5 #1: protected high-reasoning specialists are never cancelled by fast quorum."""
+    import time
+    # call_timeout_scope sets & restores contextvar cleanly
+    assert providers._CALL_TIMEOUT_VAR.get() is None
+    with providers.call_timeout_scope(360.0):
+        assert providers._CALL_TIMEOUT_VAR.get() == 360.0
+    assert providers._CALL_TIMEOUT_VAR.get() is None
+
+    cancelled = []
+
+    async def _run():
+        async def fast1():
+            await asyncio.sleep(0.01)
+            return ("fast1", "ok1", False)
+
+        async def fast2():
+            await asyncio.sleep(0.02)
+            return ("fast2", "ok2", False)
+
+        async def specialist():
+            await asyncio.sleep(0.16)
+            return ("ds-high", "specialist_gold", False)
+
+        async def hung_straggler():
+            try:
+                await asyncio.sleep(5.0)
+                return ("hung", "late", False)
+            except asyncio.CancelledError:
+                cancelled.append("hung")
+                raise
+
+        t0 = time.monotonic()
+        res = await moa.gather_proposers_with_quorum(
+            [
+                ("fast1", fast1),
+                ("fast2", fast2),
+                ("ds-high", specialist),
+                ("hung", hung_straggler),
+            ],
+            is_valid=lambda v: bool(isinstance(v, tuple) and v[1]),
+            quorum=2,
+            grace_s=0.03,
+            min_wait_s=0.03,
+            hard_timeout_s=2.0,
+            protected_keys=["ds-high"],
+            protected_timeout_s=1.0,
+        )
+        return res, time.monotonic() - t0
+
+    res, elapsed = asyncio.run(_run())
+    keys = [k for k, _ in res]
+    assert "ds-high" in keys, "protected specialist must not be cancelled by fast quorum"
+    assert "hung" not in keys and "hung" in cancelled, "non-protected straggler should be cancelled once specialist finishes"
+    assert elapsed < 0.8, f"should snap-exit right after protected specialist completes (took {elapsed:.2f}s)"
+
+
+def test_v5_empirical_truth_table_and_plan_escalation(monkeypatch):
+    """MoA v5 #1/#2/#5: truth-table induction + Plan-Then-Code escalation on oracle counterexample & stress TLE + soft budget."""
+    import time
+    import code_adv_verify
+
+    stdin_prompt = (
+        "Read integer N and print 1 if N >= 4 else 0.\n\n"
+        "Sample Input 1\n2\nSample Output 1\n0\n\n"
+        "Sample Input 2\n5\nSample Output 2\n1\n"
+    )
+
+    # 1. Empirical truth table: requires brute_validated=True, highlights [WRONG] vs [OK]
+    unvalidated = code_adv_verify.AdversarialSuite(
+        mode="stdin", brute_code="print(0)", brute_validated=False, small_inputs=["3\n", "4\n"],
+    )
+    assert code_adv_verify.build_empirical_truth_table(unvalidated) == ""
+
+    validated = code_adv_verify.AdversarialSuite(
+        mode="stdin",
+        brute_code="n = int(input())\nprint(1 if n >= 4 else 0)\n",
+        brute_validated=True,
+        brute_validation_note="validated on 2/2 small public samples",
+        small_inputs=["1\n", "2\n", "3\n", "4\n", "5\n"],
+    )
+    wrong_cand = "```python\nn = int(input())\nprint(1 if n >= 5 else 0)\n```"
+    tt = code_adv_verify.build_empirical_truth_table(validated, wrong_cand, priority_inputs=["4\n"])
+    assert "FAILING CASES (1" in tt
+    assert "INPUT(4) => EXACT=1 | [WRONG: got=0]" in tt
+    assert "PASSING CASES (4" in tt
+
+    # 2. v5 #2 + #5: Persistent oracle counterexample -> truth table injected into v5_adv_plan -> solved!
+    suite_json_cex = (
+        '```json\n'
+        '{"brute_code": "n = int(input())\\nprint(1 if n >= 4 else 0)", '
+        '"small_inputs": ["1", "2", "3", "4", "5"], '
+        '"stress_gen_code": ""}\n'
+        '```'
+    )
+    good_code = "```python\nn = int(input())\nprint(1 if n >= 4 else 0)\n```"
+    seen_tt_in_plan = []
+
+    async def fake_v5_cex(model_key, m_list, _temp, _max_tok, reasoning=None):
+        sys_txt = str(m_list[0].get("content") or "")
+        last = str(m_list[-1].get("content") or "")
+        if "adversarial competitive-programming test engineer" in sys_txt:
+            return suite_json_cex
+        if "<algorithm_plan>" in last:
+            return good_code
+        if "algorithm blueprint" in sys_txt:
+            assert "<empirical_truth_table>" in last
+            assert "MATHEMATICALLY FALSIFIED" in last
+            seen_tt_in_plan.append(last)
+            return "Theorem: output 1 iff N >= 4 (matches INPUT(4) => EXACT=1)."
+        # Both initial drafts and round-1 direct patch keep the wrong n>=5 threshold
+        return wrong_cand
+
+    monkeypatch.setattr(providers, "complete", fake_v5_cex)
+    spec_v5 = moa_designs.resolve_design("design:exec-opt1-v5")
+    spec_v5.validate_policy()
+    moa_designs.resolve_design("design:exec-jev116-v5").validate_policy()
+
+    ans, meta = asyncio.run(moa_designs.run_single_turn_design(spec_v5, [{"role": "user", "content": stdin_prompt}]))
+    assert "n >= 4" in ans
+    assert meta.get("v5_truth_table_used") is True
+    assert meta.get("v5_adv_plan_rescue_used") is True
+    assert meta.get("v5_adv_plan_reason") == "oracle_counterexample"
+    assert meta.get("v5_adv_plan_improved") is True
+    assert len(seen_tt_in_plan) == 1
+
+    # 3. v5 #5: Sample-passing solution that TLEs on stress test -> escalates to Plan-Then-Code (stress_tle)!
+    suite_json_tle = (
+        '```json\n'
+        '{"brute_code": "", '
+        '"small_inputs": ["2", "5"], '
+        '"stress_gen_code": "print(10000000)"}\n'
+        '```'
+    )
+    slow_code = (
+        "```python\n"
+        "n = int(input())\n"
+        "if n > 100:\n"
+        "    import time; time.sleep(10)\n"
+        "print(1 if n >= 4 else 0)\n"
+        "```"
+    )
+
+    async def fake_v5_tle(model_key, m_list, _temp, _max_tok, reasoning=None):
+        sys_txt = str(m_list[0].get("content") or "")
+        last = str(m_list[-1].get("content") or "")
+        if "adversarial competitive-programming test engineer" in sys_txt:
+            return suite_json_tle
+        if "<algorithm_plan>" in last:
+            return good_code
+        if "algorithm blueprint" in sys_txt:
+            assert "TIMED OUT under maximum constraints" in last
+            return "Plan: O(1) comparison without sleeping."
+        return slow_code
+
+    monkeypatch.setattr(providers, "complete", fake_v5_tle)
+    ans_tle, meta_tle = asyncio.run(moa_designs.run_single_turn_design(spec_v5, [{"role": "user", "content": stdin_prompt}]))
+    assert "time.sleep" not in ans_tle
+    assert meta_tle.get("v5_adv_plan_rescue_used") is True
+    assert meta_tle.get("v5_adv_plan_reason") == "stress_tle"
+    assert meta_tle.get("v5_adv_plan_improved") is True
+
+    # 4. v5 #1: Soft task budget exhaustion returns best verified candidate cleanly (no TimeoutError!)
+    async def fake_v5_budget(model_key, m_list, _temp, _max_tok, reasoning=None):
+        return wrong_cand
+
+    monkeypatch.setattr(providers, "complete", fake_v5_budget)
+    # Pass an already-near-expired deadline directly into _aggregate_with_verify_and_repair
+    meta_b: dict = {}
+    import code_verify
+    sample_v = code_verify.verify_candidate_on_samples(wrong_cand, stdin_prompt)
+    out_b = asyncio.run(
+        moa_designs._aggregate_with_verify_and_repair(
+            aggregator="gpt-6-luna",
+            agg_msgs=[{"role": "user", "content": stdin_prompt}],
+            messages=[{"role": "user", "content": stdin_prompt}],
+            prompt_text=stdin_prompt,
+            a_temp=0.2,
+            a_max=16384,
+            a_reason="medium",
+            exec_verify=True,
+            repair_rounds=1,
+            best_fallback=(sample_v, wrong_cand),
+            meta=meta_b,
+            adv_verify=True,
+            plan_code_rescue=True,
+            plan_code_on_adv_defect=True,
+            empirical_truth_table=True,
+            presynthesized_specialist=(sample_v, wrong_cand, "deepseek-v4.1-flash"),
+            deadline_mono=time.monotonic() + 2.0,  # < 25s reserve -> skips adv_suite gracefully!
+        )
+    )
+    assert out_b == wrong_cand
+    assert meta_b.get("budget_exhausted_at") == "adv_suite"
+
+
+def test_v5_64k_max_tokens_and_glm53_flash_fallback(monkeypatch):
+    """MoA v5.1: 64K max_tokens eliminates 32K/16K reasoning truncation & falls back to glm-5.3-flash-go first."""
+    assert providers._is_max_tokens_rejected(Exception("max_tokens exceeds maximum limit of 32768"))
+    assert not providers._is_max_tokens_rejected(Exception("rate limit 429"))
+
+    spec_v5 = moa_designs.resolve_design("design:exec-jev116-v5")
+    assert spec_v5.params["aggregator_fallbacks"][0] == "glm-5.3-flash-go"
+    assert spec_v5.params["per_model_max_tokens"]["deepseek-v4.1-flash"] == 65536
+    assert spec_v5.params["plan_max_tokens"] == 65536
+    assert spec_v5.params["agg_max_tokens"] == 65536
+    assert spec_v5.params["adv_max_tokens"] == 32768
+
+    stdin_prompt = (
+        "Read N and print N + 1.\n\n"
+        "Sample Input 1\n3\nSample Output 1\n4\n"
+    )
+    calls = []
+
+    async def fake_v5_fb(model_key, m_list, _temp, max_tok, reasoning=None):
+        sys_txt = str(m_list[0].get("content") or "")
+        last = str(m_list[-1].get("content") or "")
+        calls.append((model_key, max_tok, reasoning, sys_txt[:40]))
+        if "adversarial competitive-programming test engineer" in sys_txt:
+            # Primary adv_model (gpt-6-luna) emits bad JSON -> must fall back to glm-5.3-flash-go!
+            if model_key == "gpt-6-luna":
+                return "not valid json {"
+            assert model_key == "glm-5.3-flash-go"
+            assert max_tok == 32768
+            return '```json\n{"brute_code": "", "small_inputs": ["3"], "stress_gen_code": ""}\n```'
+        if "algorithm blueprint" in sys_txt and "<algorithm_plan>" not in last:
+            # Primary plan_model (deepseek-v4.1-flash) gets 65536 and fails -> must fall back to glm-5.3-flash-go!
+            if model_key == "deepseek-v4.1-flash":
+                assert max_tok == 65536
+                return ""
+            assert model_key == "glm-5.3-flash-go"
+            assert max_tok == 65536
+            return "Plan: read N and output N + 1."
+        if "<algorithm_plan>" in last:
+            return "```python\nprint(int(input()) + 1)\n```"
+        if model_key == "gpt-6-luna" and "<candidate" in last:
+            # Primary aggregator fails -> must fall back to glm-5.3-flash-go!
+            return ""
+        if model_key == "glm-5.3-flash-go" and "<candidate" in last:
+            assert max_tok == 65536
+            return "```python\nprint(999)\n```"
+        return "```python\nprint(999)\n```"
+
+    monkeypatch.setattr(providers, "complete", fake_v5_fb)
+    monkeypatch.setattr(
+        moa_designs,
+        "jev_select_candidates",
+        lambda _p, jc, **_kw: asyncio.sleep(0, result=(0, [3.0] * len(jc), True)),
+    )
+
+    ans, meta = asyncio.run(moa_designs.run_single_turn_design(spec_v5, [{"role": "user", "content": stdin_prompt}]))
+    assert "int(input()) + 1" in ans
+    assert meta.get("agg_model_used") == "glm-5.3-flash-go"
+    assert meta.get("v4_plan_model") == "glm-5.3-flash-go"
+    assert any(f["stage"] == "aggregate" and f["used"] == "glm-5.3-flash-go" for f in meta.get("failovers", []))
+    assert any(f["stage"] == "v4_plan" and f["used"] == "glm-5.3-flash-go" for f in meta.get("failovers", []))
+
+
+
+
 
 
