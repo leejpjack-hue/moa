@@ -183,6 +183,7 @@ async def eval_design(
     concurrency: int = 4,
 ) -> dict:
     sem = asyncio.Semaphore(concurrency)
+    eval_sem = asyncio.Semaphore(1)  # Serialize local sandbox grading on 2-vCPU host (prevents fake TLEs)
     print(f"\n==> Running {spec.name} ({len(tasks)} Beyond-Ceiling tasks) ...", flush=True)
 
     async def one(task: dict) -> dict:
@@ -211,7 +212,8 @@ async def eval_design(
                 "code": "",
             }
         else:
-            ev = await asyncio.to_thread(evaluate_beyond_task, raw, task)
+            async with eval_sem:
+                ev = await asyncio.to_thread(evaluate_beyond_task, raw, task)
 
         oc = (usage.get("by_provider") or {}).get("opencode", {}).get("total_tokens", 0)
         mark = "PASS" if ev["passed"] else "FAIL"

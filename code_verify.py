@@ -12,6 +12,7 @@ import ast
 import dataclasses
 import json
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from benchmarks import sandbox
@@ -47,6 +48,8 @@ class SampleVerification:
     runtime_ok: int
     multi_answer: bool
     details: List[str] = dataclasses.field(default_factory=list)
+    detailed_traces: List[str] = dataclasses.field(default_factory=list)
+    max_sample_ms: float = 0.0
 
     @property
     def score_tuple(self) -> Tuple[int, int, int, int]:
@@ -75,9 +78,22 @@ class SampleVerification:
             base = f"multi-answer prompt: {self.runtime_ok}/{self.samples_total} ran cleanly, {self.samples_passed}/{self.samples_total} exact-sample match"
         else:
             base = f"{self.samples_passed}/{self.samples_total} public samples PASSED"
+        if self.max_sample_ms >= 1000.0:
+            base += f" [SLOW_SAMPLE {self.max_sample_ms:.0f}ms — TLE risk]"
         if self.details:
             return f"{base} | " + "; ".join(self.details[:3])
         return base
+
+    def detailed_report(self, max_chars: int = 1600) -> str:
+        """Multi-line structured failure diagnostic for v3 traceback-guided repair."""
+        lines = [self.summary_line()]
+        if self.detailed_traces:
+            lines.append("--- Detailed Failure Trace ---")
+            lines.extend(self.detailed_traces[:3])
+        report = "\n".join(lines)
+        if len(report) > max_chars:
+            return report[:max_chars].rstrip() + "\n...[trace truncated]"
+        return report
 
 
 def _is_multi_answer_prompt(prompt: str) -> bool:
@@ -284,16 +300,43 @@ print(json.dumps({"ok": True, "result": res}, default=repr))
 
 
 _ASSERT_SAMPLE_DRIVER = r"""
-import json, sys, types
+import json, sys, traceback, types
 
 cfg = json.loads(sys.stdin.read())
 mod = types.ModuleType("__candidate__")
 sys.modules["__candidate__"] = mod
 ns = mod.__dict__
-exec(compile(cfg["code"], "<candidate>", "exec"), ns)
-exec(compile(cfg["assert_code"], "<public_example>", "exec"), ns)
+try:
+    exec(compile(cfg["code"], "<candidate>", "exec"), ns)
+    exec(compile(cfg["assert_code"], "<public_example>", "exec"), ns)
+except Exception as e:
+    tb_frames = traceback.extract_tb(e.__traceback__)
+    ex_lines = cfg["assert_code"].splitlines()
+    failing_src = ""
+    for fr in reversed(tb_frames):
+        if fr.filename == "<public_example>" and fr.lineno and 1 <= fr.lineno <= len(ex_lines):
+            failing_src = f"Failing assertion (line {fr.lineno}): {ex_lines[fr.lineno - 1].strip()}"
+            break
+    cand_lines = cfg["code"].splitlines()
+    cand_src = ""
+    for fr in reversed(tb_frames):
+        if fr.filename == "<candidate>" and fr.lineno and 1 <= fr.lineno <= len(cand_lines):
+            cand_src = f"Candidate line {fr.lineno}: {cand_lines[fr.lineno - 1].strip()}"
+            break
+    parts = [f"{type(e).__name__}: {e}".strip()]
+    if failing_src:
+        parts.append(failing_src)
+    if cand_src:
+        parts.append(cand_src)
+    sys.stderr.write("\n".join(parts) + "\n")
+    sys.exit(1)
 print(json.dumps({"ok": True}))
 """
+
+
+def _clip_trace(s: str, n: int = 360) -> str:
+    s = (s or "").strip()
+    return s if len(s) <= n else s[:n].rstrip() + "..."
 
 
 def verify_candidate_on_samples(
@@ -310,14 +353,19 @@ def verify_candidate_on_samples(
             has_code=False, syntax_ok=False, code="",
             samples_total=len(samples), samples_passed=0, runtime_ok=0,
             multi_answer=multi, details=["empty_code"],
+            detailed_traces=["No runnable Python code was extracted from the candidate output."],
         )
     try:
         ast.parse(code)
     except SyntaxError as e:
+        code_lines = code.splitlines()
+        bad_line = code_lines[e.lineno - 1].strip() if (e.lineno and 1 <= e.lineno <= len(code_lines)) else ""
+        msg = f"syntax_error: {e.msg} (line {e.lineno})"
+        trace = f"{msg}\nOffending line {e.lineno}: {bad_line}" if bad_line else msg
         return SampleVerification(
             has_code=True, syntax_ok=False, code=code,
             samples_total=len(samples), samples_passed=0, runtime_ok=0,
-            multi_answer=multi, details=[f"syntax_error: {e.msg} (line {e.lineno})"],
+            multi_answer=multi, details=[msg], detailed_traces=[trace],
         )
 
     if not samples:
@@ -330,21 +378,40 @@ def verify_candidate_on_samples(
     passed = 0
     ran_ok = 0
     details: List[str] = []
+    detailed_traces: List[str] = []
+    max_ms = 0.0
 
     for smp in samples:
+        t0 = time.perf_counter()
         if smp.kind == "stdin":
             rc, out, err, timed_out = sandbox.run_python_script(
                 code, stdin_data=smp.stdin_input, timeout=per_sample_timeout,
             )
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            max_ms = max(max_ms, dt_ms)
             if timed_out:
                 details.append(f"{smp.label}: TIMEOUT (>{per_sample_timeout:.0f}s)")
+                detailed_traces.append(
+                    f"[{smp.label}] TIMEOUT (>{per_sample_timeout:.0f}s) on input:\n{_clip_trace(smp.stdin_input, 200)}\n"
+                    "Diagnosis: infinite loop or suboptimal asymptotic complexity."
+                )
                 continue
             if rc != 0:
-                last = (err.strip().splitlines() or ["runtime_error"])[-1][:100]
+                err_lines = err.strip().splitlines()
+                last = (err_lines or ["runtime_error"])[-1][:100]
                 details.append(f"{smp.label}: RuntimeError ({last})")
+                tail_tb = "\n".join(err_lines[-6:])
+                detailed_traces.append(
+                    f"[{smp.label}] RuntimeError on input:\n{_clip_trace(smp.stdin_input, 180)}\n"
+                    f"Traceback:\n{_clip_trace(tail_tb, 380)}"
+                )
                 continue
             if not out.strip():
                 details.append(f"{smp.label}: empty stdout")
+                detailed_traces.append(
+                    f"[{smp.label}] Empty stdout on input:\n{_clip_trace(smp.stdin_input, 180)}\n"
+                    f"Expected:\n{_clip_trace(smp.expected_output, 180)}"
+                )
                 continue
             ran_ok += 1
             if sandbox._outputs_match_stdin(out, smp.expected_output):
@@ -353,16 +420,25 @@ def verify_candidate_on_samples(
                 got_s = out.strip().replace("\n", "\\n")[:60]
                 exp_s = smp.expected_output.strip().replace("\n", "\\n")[:60]
                 if multi:
-                    # Check if first token (e.g. optimal cost K) matches
                     g0 = out.split()[0] if out.split() else ""
                     e0 = smp.expected_output.split()[0] if smp.expected_output.split() else ""
                     if g0 != e0:
                         ran_ok -= 1
                         details.append(f"{smp.label}: first token mismatch (got {g0!r}, expected {e0!r})")
+                        detailed_traces.append(
+                            f"[{smp.label}] Optimal first-token mismatch: got {g0!r}, expected {e0!r}\n"
+                            f"Input:\n{_clip_trace(smp.stdin_input, 180)}"
+                        )
                     else:
                         details.append(f"{smp.label}: alternate valid-cost output (got {got_s!r} vs sample {exp_s!r})")
                 else:
                     details.append(f"{smp.label}: FAIL (got {got_s!r}, expected {exp_s!r})")
+                    detailed_traces.append(
+                        f"[{smp.label}] Wrong Answer:\n"
+                        f"Input:\n{_clip_trace(smp.stdin_input, 180)}\n"
+                        f"Expected:\n{_clip_trace(smp.expected_output, 180)}\n"
+                        f"Actual:\n{_clip_trace(out, 180)}"
+                    )
         elif smp.kind == "assert":
             payload = json.dumps({
                 "code": code,
@@ -371,12 +447,20 @@ def verify_candidate_on_samples(
             rc, out, err, timed_out = sandbox.run_python_script(
                 _ASSERT_SAMPLE_DRIVER, stdin_data=payload, timeout=per_sample_timeout,
             )
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            max_ms = max(max_ms, dt_ms)
             if timed_out:
                 details.append(f"{smp.label}: TIMEOUT (>{per_sample_timeout:.0f}s)")
+                detailed_traces.append(
+                    f"[{smp.label}] TIMEOUT (>{per_sample_timeout:.0f}s) executing public examples. "
+                    "Likely exponential backtracking, infinite loop, or non-incremental recalculation."
+                )
                 continue
             if rc != 0:
-                last = (err.strip().splitlines() or ["assertion_failed"])[-1][:120]
-                details.append(f"{smp.label}: FAIL ({last})")
+                err_lines = [ln for ln in err.strip().splitlines() if ln.strip()]
+                first_line = (err_lines[0] if err_lines else "assertion_failed")[:120]
+                details.append(f"{smp.label}: FAIL ({first_line})")
+                detailed_traces.append(f"[{smp.label}] Public Example Failure:\n{_clip_trace(err, 480)}")
                 continue
             ran_ok += 1
             passed += 1
@@ -389,24 +473,37 @@ def verify_candidate_on_samples(
             rc, out, err, timed_out = sandbox.run_python_script(
                 _LC_SAMPLE_DRIVER, stdin_data=payload, timeout=per_sample_timeout,
             )
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            max_ms = max(max_ms, dt_ms)
             if timed_out:
                 details.append(f"{smp.label}: TIMEOUT (>{per_sample_timeout:.0f}s)")
+                detailed_traces.append(f"[{smp.label}] TIMEOUT on kwargs={_clip_trace(repr(smp.kwargs), 180)}")
                 continue
             if rc != 0:
-                last = (err.strip().splitlines() or ["runtime_error"])[-1][:100]
+                err_lines = err.strip().splitlines()
+                last = (err_lines or ["runtime_error"])[-1][:100]
                 details.append(f"{smp.label}: RuntimeError ({last})")
+                detailed_traces.append(
+                    f"[{smp.label}] RuntimeError on kwargs={_clip_trace(repr(smp.kwargs), 160)}\n"
+                    f"{_clip_trace(chr(10).join(err_lines[-6:]), 360)}"
+                )
                 continue
             try:
                 last_line = [ln for ln in out.splitlines() if ln.strip()][-1]
                 got = json.loads(last_line)["result"]
             except Exception:  # noqa: BLE001
                 details.append(f"{smp.label}: unparseable return value")
+                detailed_traces.append(f"[{smp.label}] Unparseable return value from method {smp.method_name}")
                 continue
             ran_ok += 1
             if got == smp.expected_val:
                 passed += 1
             else:
                 details.append(f"{smp.label}: FAIL (got {got!r}, expected {smp.expected_val!r})")
+                detailed_traces.append(
+                    f"[{smp.label}] Wrong Answer on kwargs={_clip_trace(repr(smp.kwargs), 180)}\n"
+                    f"Expected: {smp.expected_val!r}\nActual: {got!r}"
+                )
 
     return SampleVerification(
         has_code=True,
@@ -417,4 +514,6 @@ def verify_candidate_on_samples(
         runtime_ok=ran_ok,
         multi_answer=multi,
         details=details,
+        detailed_traces=detailed_traces,
+        max_sample_ms=round(max_ms, 1),
     )

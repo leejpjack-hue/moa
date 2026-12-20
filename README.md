@@ -172,6 +172,7 @@ Evaluates whether MoA **increases or decreases** programming ability with object
 
 | Suite | Winning Design | Pass@1 | Δ vs. Best Single | Key Takeaway |
 |---|---|---:|---:|---|
+| **Beyond-Ceiling 4-Tier (16: AC 2722–3352, CF 2900–3500, 4 Systems Fns)** | `v3:exec-jev116-v3` | **75.0%** (12/16) | **+18.8%** vs `ds-1214@high-32k` (9/16), **+37.5%** vs `gpt-6-luna` (6/16), **−18.2% OC tok** vs v2 | Beat 3-model single Oracle Union (11/16) by solving `fn:reactive_spreadsheet` (0/4 singles); solved CF 2900 `2001_E2` + CF 3100 `2046_D` |
 | **Hardest 11 — v2 Exec-Guided (8 LCB HARD + 3 ARC Div 1)** | `v2:exec-opt1-moa` & `v2:exec-jev116-top2-gpt6` | **100.0%** (11/11 true; 9/11 stock LCB*) | **+9.1%** vs `ds-1214@high-32k` (10/11), **−24.5% lat & −7.8% OC tok** vs v1 | Upgrades #1/#2/#3 fixed `3733` Jev pick, `arc192_b` 260s timeout & `arc190_a` regression |
 | **Hardest 11 — v1 (8 LCB HARD + 3 ARC Div 1)** | `new:opt1-moa-ds1214-hi` | **81.8%** (9/11) | **+9.1%** vs `ds-v4.1-flash-1214@high` (8/11), **+27.3%** vs `gpt-6-luna` (6/11) | DS-1214 solo jumped +62.5% over old DS-Pro (6/8 vs 1/8); `jev-1.16.0` beat `jev-1.14.0` by **+18.2%** (`8/11` vs `6/11`) |
 | **5-Level Ladder (L1–L4 Algos)** (12) | Option 1 MoA & Gemini 4 Neon | **100.0%** (12/12) | **+8.3%** vs `gpt-6-luna` (11/12), **+25.0%** vs `qwen4-max` (9/12) | Option 1 MoA solved ARC Div 1 `arc196_c` where both single models failed |

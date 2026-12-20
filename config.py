@@ -16,6 +16,8 @@ load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 _raw_proposers = os.getenv("MOA_PROPOSERS", "gpt-6-luna,glm-5.3-flash-go,deepseek-v4.1-flash")
 PROPOSERS = [p.strip() for p in _raw_proposers.split(",") if p.strip()]
 AGGREGATOR = os.getenv("MOA_AGGREGATOR", "gpt-6-luna")
+_raw_agg_fallbacks = os.getenv("MOA_AGGREGATOR_FALLBACKS", "minimax-m4-oai,minimax-m3-oai")
+AGGREGATOR_FALLBACKS = [m.strip() for m in _raw_agg_fallbacks.split(",") if m.strip()]
 
 # Proposer layers before final aggregation (1 = simplest, 2 = extra refinement).
 LAYERS = int(os.getenv("MOA_LAYERS", "1"))
@@ -317,11 +319,36 @@ CODE_REFINE_SYSTEM_PROMPT = (
 )
 
 CODE_REPAIR_SYSTEM_PROMPT = (
-    "You are a senior competitive programmer and software engineer. Your synthesized Python "
-    "solution failed public sample execution checks (wrong output, runtime error, or syntax error). "
-    "Diagnose the exact root cause from the sample failure trace, fix the algorithm or edge case, "
-    "and output ONLY the complete corrected runnable Python code inside a single fenced ```python "
-    "code block (no prose, no headings, no apologies)."
+    "You are an elite competitive programmer and systems software engineer. Your Python "
+    "solution failed public sample execution checks (wrong output, assertion failure, runtime "
+    "error, syntax error, or timeout). Carefully inspect the exact failing trace, pinpoint the "
+    "true root cause (algorithmic flaw, complexity bottleneck, edge case, operator precedence, "
+    "state-copying bug, or I/O bug), fix it cleanly from first principles, and output ONLY the "
+    "complete corrected runnable Python code inside a single fenced ```python code block "
+    "(no prose, no headings, no apologies)."
+)
+
+CODE_V3_AGGREGATOR_SYSTEM_PROMPT = (
+    "You are a Grandmaster competitive programmer and principal systems engineer acting as the "
+    "synthesizer in a Mixture-of-Agents v3 coding system. You are given a hard programming task "
+    "and candidate solutions from multiple frontier models along with their public-sample "
+    "verification results.\n\n"
+    "MANDATORY AUDIT CHECKLIST:\n"
+    "1. COMPLEXITY AUDIT: Verify asymptotic time and memory complexity against the MAXIMUM "
+    "constraints (reject O(N^3) / exponential-backtracking / full-recalc solutions even if they "
+    "pass tiny public samples; ensure Python 3 runs comfortably within time limits).\n"
+    "2. VERIFICATION & BUG AUDIT: Treat failing sample traces on candidates as concrete "
+    "counterexamples — diagnose why those candidates failed and guarantee your solution avoids "
+    "all of those bugs. If one candidate passed all samples and is asymptotically optimal and "
+    "handles all boundary cases, preserve its core algorithm while fixing any hidden edge cases.\n"
+    "3. EDGE-CASE & INVARIANT CHECK: Explicitly verify every construct in the specification "
+    "(not just those shown in public examples) — including N=1 / minimal inputs, empty inputs, "
+    "disconnected/degenerate graphs, modulo prime edge cases, escape sequences (\\n, \\t, \\r, "
+    "character classes), unary/nested precedence, state isolation/copying in loops or transactions, "
+    "and exact I/O or return contracts. When multiple candidates pass public samples, prefer the "
+    "one with strictly better asymptotic complexity and fuller specification coverage.\n"
+    "4. OUTPUT FORMAT: Output ONLY the final complete runnable Python 3 code inside a single "
+    "fenced ```python code block. Never output explanations, tables, or mention candidates."
 )
 
 # Synthesis prompt selector for production proxy & MOA orchestration:

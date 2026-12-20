@@ -206,8 +206,10 @@ def build_repair_messages(
     failure_summary: str,
     *,
     reference_draft: Optional[str] = None,
+    attempt_idx: int = 1,
+    is_cross_model_rescue: bool = False,
 ) -> List[dict]:
-    """Build a targeted single-turn code repair prompt from public sample failures."""
+    """Build a targeted code repair prompt from rich public-sample failure diagnostics."""
     rest = [m for m in messages if m.get("role") != "system"]
     sys_parts = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
     sys_content = "\n\n".join(sys_parts + [config.CODE_REPAIR_SYSTEM_PROMPT]) if sys_parts else config.CODE_REPAIR_SYSTEM_PROMPT
@@ -216,14 +218,22 @@ def build_repair_messages(
         ref_block = (
             f"\n\n<reference_candidate>\n{_escape_xml_tag(reference_draft, 'reference_candidate')}\n</reference_candidate>"
         )
+    rescue_note = (
+        "CROSS-MODEL RESCUE PASS: Prior model attempts failed public verification. "
+        "Do NOT blindly patch surface symptoms — re-derive the core algorithm or data structure "
+        "invariants from scratch if the previous approach is fundamentally flawed.\n\n"
+        if is_cross_model_rescue else ""
+    )
     repair_msg = {
         "role": "user",
         "content": (
-            "Your previous synthesized solution failed public sample execution checks:\n"
-            f"Failure trace: {failure_summary}\n\n"
+            f"{rescue_note}"
+            f"Repair attempt #{attempt_idx}: The previous Python solution failed public sample verification:\n"
+            f"<failure_diagnostics>\n{_escape_xml_tag(failure_summary, 'failure_diagnostics')}\n</failure_diagnostics>\n\n"
             f"<previous_solution>\n{_escape_xml_tag(failed_code, 'previous_solution')}\n</previous_solution>"
             f"{ref_block}\n\n"
-            "Fix the bug cleanly and output ONLY the complete corrected runnable Python code inside a single ```python block."
+            "Fix the exact root cause cleanly, verify edge cases and asymptotic complexity mentally, "
+            "and output ONLY the complete corrected runnable Python 3 code inside a single ```python block."
         ),
     }
     return [{"role": "system", "content": sys_content}, *rest, repair_msg]
@@ -460,15 +470,24 @@ async def run_moa(messages: List[dict]) -> str:
     agg_messages = build_aggregation_messages(
         messages, proposals, prompt_style=style, sample_notes=sample_notes,
     )
-    try:
-        answer = await providers.complete(
-            config.AGGREGATOR, agg_messages, config.AGGREGATOR_TEMPERATURE, agg_max, agg_r,
-        )
-    except Exception as e:  # noqa: BLE001
-        log.warning("aggregator %s failed (%s); falling back to best proposer draft", config.AGGREGATOR, _safe_log(str(e), 140))
-        return best_verified_draft[1] if best_verified_draft else proposals[0]
+    agg_chain = [config.AGGREGATOR] + [
+        m for m in getattr(config, "AGGREGATOR_FALLBACKS", [])
+        if m and m != config.AGGREGATOR and m in providers.MODELS
+    ]
 
-    if not answer or not answer.strip():
+    async def _complete_agg_chain(msgs_in: List[dict], reasoning_in: str) -> str:
+        eff_max = config.max_tokens_for(reasoning_in, config.AGGREGATOR_MAX_TOKENS)
+        for mk in agg_chain:
+            try:
+                out = await providers.complete(mk, msgs_in, config.AGGREGATOR_TEMPERATURE, eff_max, reasoning_in)
+                if out and out.strip():
+                    return out
+            except Exception as e:  # noqa: BLE001
+                log.warning("aggregator %s failed (%s); trying fallback", mk, _safe_log(str(e), 140))
+        return ""
+
+    answer = await _complete_agg_chain(agg_messages, agg_r)
+    if not answer:
         return best_verified_draft[1] if best_verified_draft else proposals[0]
 
     if use_verify:
@@ -476,18 +495,15 @@ async def run_moa(messages: List[dict]) -> str:
         agg_v = await asyncio.to_thread(code_verify.verify_candidate_on_samples, answer, prompt_text)
         repair_rounds = max(0, int(getattr(config, "EXEC_REPAIR_ROUNDS", 1)))
         cur_ans, cur_v = answer, agg_v
-        for _ in range(repair_rounds):
+        for r_idx in range(repair_rounds):
             if cur_v.all_passed:
                 break
             ref = best_verified_draft[1] if (best_verified_draft and best_verified_draft[0].score_tuple > cur_v.score_tuple) else None
-            rep_msgs = build_repair_messages(messages, cur_ans, cur_v.summary_line(), reference_draft=ref)
-            try:
-                repaired = await providers.complete(
-                    config.AGGREGATOR, rep_msgs, config.AGGREGATOR_TEMPERATURE, agg_max, agg_r,
-                )
-            except Exception:  # noqa: BLE001
-                break
-            if not repaired or not repaired.strip():
+            rep_msgs = build_repair_messages(
+                messages, cur_ans, cur_v.detailed_report(), reference_draft=ref, attempt_idx=r_idx + 1,
+            )
+            repaired = await _complete_agg_chain(rep_msgs, agg_r)
+            if not repaired:
                 break
             rep_v = await asyncio.to_thread(code_verify.verify_candidate_on_samples, repaired, prompt_text)
             if rep_v.score_tuple >= cur_v.score_tuple:

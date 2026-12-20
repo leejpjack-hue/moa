@@ -536,3 +536,99 @@ def test_exec_guided_jev_filters_sample_failing_draft_and_repair_reverts_regress
     assert meta2.get("agg_reverted_to_best_proposer") is True
 
 
+def test_v3_detailed_assert_trace_adaptive_rescue_and_cross_provider_failover(monkeypatch):
+    import code_verify
+
+    # 1. Verify detailed_report() includes the exact failing assert source line!
+    fn_prompt = (
+        "Implement `f(x)` returning `x * 2`.\n\n"
+        "### Public Examples\n"
+        "```python\n"
+        "assert f(2) == 4\n"
+        "assert f(5) == 10\n"
+        "```\n"
+    )
+    buggy = "```python\ndef f(x):\n    return x + 2\n```"
+    fixed = "```python\ndef f(x):\n    return x * 2\n```"
+    sv = code_verify.verify_candidate_on_samples(buggy, fn_prompt)
+    assert not sv.all_passed
+    rep = sv.detailed_report()
+    assert "assert f(5) == 10" in rep
+    assert sv.max_sample_ms >= 0.0
+
+    # 2. Verify exec-opt1-v3 adaptive escalation (0 proposers pass -> high 32K) + Round 2 cross-model rescue!
+    msgs = [{"role": "user", "content": fn_prompt}]
+    call_log = []
+
+    async def fake_v3_complete(model_key, m_list, _temp, max_tok, reasoning=None):
+        last = str(m_list[-1].get("content") or "")
+        call_log.append((model_key, reasoning, max_tok, "<failure_diagnostics>" in last, "<candidate" in last))
+        # All proposers fail; initial agg & round 1 repair fail; Round 2 cross-model rescue (DS-1214) fixes it!
+        if "<failure_diagnostics>" in last and model_key == "deepseek-v4.1-flash":
+            assert "assert f(5) == 10" in last
+            assert "CROSS-MODEL RESCUE PASS" in last
+            assert reasoning == "high" and max_tok == 32768
+            return fixed
+        return buggy
+
+    monkeypatch.setattr(providers, "complete", fake_v3_complete)
+    spec_v3 = moa_designs.resolve_design("design:exec-opt1-v3")
+    spec_v3.validate_policy()
+    ans, meta = asyncio.run(moa_designs.run_single_turn_design(spec_v3, msgs))
+    assert ans == fixed
+    assert meta["adaptive_escalated"] is True
+    assert meta["repairs_attempted"] == 2
+    assert meta["rescue_used"] is True
+    assert meta["repair_model_used"] == "deepseek-v4.1-flash"
+    # Verify initial aggregation escalated to high 32K because 0 proposers passed!
+    agg_calls = [c for c in call_log if c[4]]
+    assert agg_calls and agg_calls[0][1] == "high" and agg_calls[0][2] == 32768
+
+    # 3. Verify cross-provider 429 failover when OpenCode Go aggregators raise!
+    async def fake_429_complete(model_key, m_list, _temp, _max_tok, reasoning=None):
+        last = str(m_list[-1].get("content") or "")
+        if ("<candidate" in last or "<failure_diagnostics>" in last) and model_key in ("gpt-6-luna", "deepseek-v4.1-flash"):
+            raise RuntimeError("Error code: 429 - OpenCode Go usage limit reached")
+        if model_key == "minimax-m4-oai":
+            return fixed
+        return buggy
+
+    monkeypatch.setattr(providers, "complete", fake_429_complete)
+    ans2, meta2 = asyncio.run(moa_designs.run_single_turn_design(spec_v3, msgs))
+    assert ans2 == fixed
+    assert meta2.get("failovers") and meta2["failovers"][0]["used"] == "minimax-m4-oai"
+
+    # 5. Optional sole-passer fast-path preserves the single sample-passing specialist when opted in
+    agg_called = []
+
+    async def fake_sole_passer(model_key, m_list, _temp, _max_tok, reasoning=None):
+        last = str(m_list[-1].get("content") or "")
+        if "<candidate" in last:
+            agg_called.append(model_key)
+            return buggy
+        return fixed if model_key == "deepseek-v4.1-flash" else buggy
+
+    monkeypatch.setattr(providers, "complete", fake_sole_passer)
+    spec_v3_fast = moa_designs.DesignSpec(
+        name="exec-opt1-v3-fast",
+        kind=spec_v3.kind,
+        description=spec_v3.description,
+        params={**spec_v3.params, "sole_passer_passthrough": True},
+    )
+    ans3, meta3 = asyncio.run(moa_designs.run_single_turn_design(spec_v3_fast, msgs))
+    assert ans3 == fixed
+    assert meta3.get("sole_passer_preserved") == "deepseek-v4.1-flash"
+    assert agg_called == []  # zero wasted aggregator tokens when opted in!
+
+    # 4. Policy guard blocks forbidden OpenCode Go models in rescue_model / aggregator_fallbacks
+    bad_spec = moa_designs.DesignSpec(
+        name="bad-v3",
+        kind="classic_code",
+        description="blocked rescue",
+        params={"proposers": ["gpt-6-luna"], "aggregator": "gpt-6-luna", "rescue_model": "gemini-4-argon"},
+    )
+    with pytest.raises(PermissionError):
+        bad_spec.validate_policy()
+
+
+
