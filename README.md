@@ -1,6 +1,12 @@
 # MOA — Mixture-of-Agents Proxy & Programming Benchmark Suite
 
-An OpenAI-compatible Mixture-of-Agents (MoA) proxy and execution-verified programming benchmark framework built over **MiniMax Token Plan**, **OpenCode Go**, and **TypeSafe Jev** (with optional support for z.ai GLM Coding Plan and local `llama.cpp`).
+MOA is an OpenAI-compatible Mixture-of-Agents proxy plus an execution-verified programming benchmark suite.
+
+It is for developers who want one OpenAI-compatible endpoint that combines models, and who want to compare coding results.
+
+To try it: clone this repository, install the dependencies, fill `.env`, and start `server.py`. The proxy serves `http://localhost:8000/v1`. The Quick Start below has the commands.
+
+The stack is built over **MiniMax Token Plan**, **OpenCode Go**, and **TypeSafe Jev** (with optional support for z.ai GLM Coding Plan and local `llama.cpp`).
 
 - **`server.py`** — Exposes your MoA pipeline as a single OpenAI-compatible endpoint (`http://localhost:8000/v1`, model `moa-best`), plus named virtual routes (`baseline:*`, `design:*`, `agent:*`) for live A/B benchmarking.
 - **`code_bench.py`** — Zero-Docker, unit-test-verified programming benchmark suite (Track A single-turn + Track B multi-file agentic tool calling) with per-provider token telemetry, McNemar fixed/broken diagnostics, and an editorial HTML infographic generator (`code_bench.py html`).
