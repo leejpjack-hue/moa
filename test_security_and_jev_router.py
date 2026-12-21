@@ -966,6 +966,11 @@ def test_v5_64k_max_tokens_and_glm53_flash_fallback(monkeypatch):
     monkeypatch.setattr(providers, "complete", fake_v5_fb)
     monkeypatch.setattr(
         moa_designs,
+        "jev_classify_hard_difficulty",
+        lambda *_a, **_kw: asyncio.sleep(0, result=(3.0, 0.01, True)),
+    )
+    monkeypatch.setattr(
+        moa_designs,
         "jev_select_candidates",
         lambda _p, jc, **_kw: asyncio.sleep(0, result=(0, [3.0] * len(jc), True)),
     )
@@ -976,6 +981,54 @@ def test_v5_64k_max_tokens_and_glm53_flash_fallback(monkeypatch):
     assert meta.get("v4_plan_model") == "glm-5.3-flash-go"
     assert any(f["stage"] == "aggregate" and f["used"] == "glm-5.3-flash-go" for f in meta.get("failovers", []))
     assert any(f["stage"] == "v4_plan" and f["used"] == "glm-5.3-flash-go" for f in meta.get("failovers", []))
+
+
+def test_v52_jev_hard_route_uses_claude_haiku55_128k_not_gpt6(monkeypatch):
+    """MoA v5.2: Jev difficulty layer routes very difficult tasks to Claude Haiku 5.5 (128K) without GPT-6 Luna."""
+    spec_v5 = moa_designs.resolve_design("design:exec-jev116-v5")
+    spec_v5.validate_policy()
+    assert spec_v5.params["per_model_max_tokens"]["claude-haiku-5.5"] == 65536
+    assert spec_v5.params["hard_route_max_tokens"] == 128000
+    assert spec_v5.params["hard_route_model"] == "claude-haiku-5.5"
+    assert "gpt-6-luna" in spec_v5.params["hard_route_exclude_models"]
+
+    stdin_prompt = "Read N and print N * 3.\n\nSample Input 1\n4\nSample Output 1\n12\n"
+    seen_models = []
+    seen_haiku_tokens = []
+
+    async def fake_hard_complete(model_key, m_list, _temp, max_tok, reasoning=None):
+        seen_models.append(model_key)
+        assert model_key != "gpt-6-luna", "GPT-6 Luna must NOT be called on Jev-routed very difficult tasks!"
+        if model_key == "claude-haiku-5.5":
+            seen_haiku_tokens.append((max_tok, reasoning))
+        sys_txt = str(m_list[0].get("content") or "")
+        if "adversarial competitive-programming test engineer" in sys_txt:
+            return '```json\n{"brute_code": "", "small_inputs": ["4"], "stress_gen_code": ""}\n```'
+        return "```python\nprint(int(input()) * 3)\n```"
+
+    monkeypatch.setattr(providers, "complete", fake_hard_complete)
+    monkeypatch.setattr(
+        moa_designs,
+        "jev_classify_hard_difficulty",
+        lambda *_a, **_kw: asyncio.sleep(0, result=(8.7, 0.47, True)),
+    )
+    monkeypatch.setattr(
+        moa_designs,
+        "jev_select_candidates",
+        lambda _p, jc, **_kw: asyncio.sleep(0, result=(0, [3.0] * len(jc), True)),
+    )
+
+    ans, meta = asyncio.run(moa_designs.run_single_turn_design(spec_v5, [{"role": "user", "content": stdin_prompt}]))
+    assert "int(input()) * 3" in ans
+    assert meta.get("jev_hard_routed") is True
+    assert meta.get("jev_hard_route_model") == "claude-haiku-5.5"
+    assert meta.get("jev_hard_route_max_tokens") == 128000
+    assert meta.get("jev_hard_route_call_timeout_s") == 600.0
+    assert meta.get("jev_hard_route_task_budget_s") == 1320.0
+    assert meta.get("agg_model_used") == "claude-haiku-5.5"
+    assert "gpt-6-luna" not in seen_models
+    assert any(mt == 128000 and r == "high" for mt, r in seen_haiku_tokens)
+
 
 
 

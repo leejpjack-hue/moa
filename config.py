@@ -29,10 +29,13 @@ AGGREGATOR_TEMPERATURE = float(os.getenv("MOA_AGGREGATOR_TEMP", "0.3"))
 # panel members think OFF and write short drafts; the judge thinks ON with room
 # to synthesize. (Disabling panel thinking also avoids reasoning models burning
 # their whole token budget on hidden thinking and returning an empty draft.)
-# 1M is the *context* window; 131072 (128K) is the max *output* these APIs accept.
+# 1M is the *context* window; 131072 (128K) is the max *output* these APIs accept
+# (MiniMax-M4 supports up to 1M context and >=256K output tokens).
 PROPOSER_MAX_TOKENS = int(os.getenv("MOA_PROPOSER_MAX_TOKENS", "16384"))
 PROPOSER_HIGH_MAX_TOKENS = int(os.getenv("MOA_PROPOSER_HIGH_MAX_TOKENS", "32768"))
 AGGREGATOR_MAX_TOKENS = int(os.getenv("MOA_AGGREGATOR_MAX_TOKENS", "24576"))
+MINIMAX_M4_CONTEXT_WINDOW = int(os.getenv("MOA_MINIMAX_M4_CONTEXT_WINDOW", "1000000"))
+MINIMAX_M4_MAX_TOKENS = int(os.getenv("MOA_MINIMAX_M4_MAX_TOKENS", "131072"))
 PROPOSER_REASONING = os.getenv("MOA_PROPOSER_REASONING", "minimal")   # think OFF by default
 AGGREGATOR_REASONING = os.getenv("MOA_AGGREGATOR_REASONING", "medium")
 # Quorum & straggler cutoff for parallel proposer layers (prevents one hung model
@@ -328,15 +331,38 @@ CODE_REPAIR_SYSTEM_PROMPT = (
     "(no prose, no headings, no apologies)."
 )
 
+_CPYTHON_STDLIB_SPEED_RULES = (
+    "CPYTHON 3.13 STDLIB-ONLY & SPEED RULES:\n"
+    "- Use ONLY the Python 3 standard library (NEVER import numpy, scipy, numba, or third-party packages).\n"
+    "- On tight constraints in CPython 3.13: strip inactive/empty rows or columns and transpose to "
+    "minimize any exponential dimension; cache mask/popcount tables across test cases; skip zero "
+    "multipliers; defer `% MOD` outside inner loops (Python bigints never overflow).\n"
+    "- For bitmask/matrix/interval DP inner loops (e.g. N<=16), pack fixed-size row/column arrays "
+    "into a single Python `int` using 64-80-bit slots (Kronecker bigint packing) so vector/matrix "
+    "accumulations run in C-level integer multiply/add (`+= a * b`) instead of nested Python loops.\n"
+    "- For O(N) inner subarray/prefix/convex-hull scans, prefer C-level `itertools.accumulate`, "
+    "`map`, `operator.add`/`sub`, slice ops, and local variable bindings over deep Python loops."
+)
+
+CODE_V5_HARD_PROPOSER_SYSTEM_PROMPT = (
+    "You are an ICPC World Finals / IOI Gold Medalist solving an extreme Grandmaster problem in "
+    "pure Python 3.\n\n"
+    + _CPYTHON_STDLIB_SPEED_RULES
+    + "\n- Output ONLY the complete runnable Python 3 code inside a single fenced ```python block "
+    "(no prose, no sample hardcoding)."
+)
+
 CODE_V3_AGGREGATOR_SYSTEM_PROMPT = (
     "You are a Grandmaster competitive programmer and principal systems engineer acting as the "
     "synthesizer in a Mixture-of-Agents v3 coding system. You are given a hard programming task "
     "and candidate solutions from multiple frontier models along with their public-sample "
     "verification results.\n\n"
     "MANDATORY AUDIT CHECKLIST:\n"
-    "1. COMPLEXITY AUDIT: Verify asymptotic time and memory complexity against the MAXIMUM "
+    "1. COMPLEXITY & CPYTHON AUDIT: Verify asymptotic time and memory complexity against the MAXIMUM "
     "constraints (reject O(N^3) / exponential-backtracking / full-recalc solutions even if they "
-    "pass tiny public samples; ensure Python 3 runs comfortably within time limits).\n"
+    "pass tiny public samples; use ONLY Python 3 stdlib — NEVER import numpy/third-party packages — "
+    "and ensure CPython 3.13 runs comfortably within time limits via bigint bit-packing, deferred "
+    "`% MOD`, empty-row/col stripping, or C-level `itertools`/`map` when needed).\n"
     "2. VERIFICATION & BUG AUDIT: Treat failing sample traces on candidates as concrete "
     "counterexamples — diagnose why those candidates failed and guarantee your solution avoids "
     "all of those bugs. If one candidate passed all samples and is asymptotically optimal and "
@@ -360,12 +386,18 @@ CODE_V4_ADV_REPAIR_SYSTEM_PROMPT = (
     "RULES:\n"
     "1. Objective crashes, timeouts, and validated brute-force counterexamples are 100% real bugs "
     "— diagnose the mathematical or implementation root cause and fix it completely.\n"
-    "2. For synthetic spec-coverage assertion failures, cross-check each failing probe carefully "
+    "2. If a max-constraint stress test TIMED OUT or ran SLOW: preserve the exact mathematical "
+    "algorithm if already asymptotically optimal and eliminate CPython constant-factor bottlenecks "
+    "(pure Python 3 stdlib ONLY — NO numpy; use Python `int` 64-80-bit Kronecker bigint packing "
+    "for bitmask/matrix DP, strip empty rows/cols and transpose to minimize 2^n, defer `% MOD` "
+    "outside inner loops, skip zeros, and use `itertools`/`map`), OR replace an asymptotically slow "
+    "loop with convex-hull/WQS/bitmask DP.\n"
+    "3. For synthetic spec-coverage assertion failures, cross-check each failing probe carefully "
     "against the original specification: fix EVERY genuine spec gap (e.g. missing escape "
     "sequences, precedence, edge cases, recursion limits), and ignore any synthetic probe that "
     "contradicts the written specification.\n"
-    "3. Your revised solution MUST preserve 100% pass rate on all official public examples.\n"
-    "4. Output ONLY the complete corrected runnable Python 3 code inside a single fenced ```python "
+    "4. Your revised solution MUST preserve 100% pass rate on all official public examples.\n"
+    "5. Output ONLY the complete corrected runnable Python 3 code inside a single fenced ```python "
     "code block (no prose, no headings)."
 )
 
@@ -375,17 +407,21 @@ CODE_V4_PLAN_SYSTEM_PROMPT = (
     "algorithm blueprint (<= 900 words) containing:\n"
     "1. Key mathematical reduction / theorem / invariant.\n"
     "2. Exact DP state, graph/flow construction, or bitmask recurrence and transitions.\n"
-    "3. Proof that time and memory complexity easily pass in Python 3 under maximum constraints.\n"
+    "3. Concrete CPython 3.13 pure-stdlib speed proof under ALL maximum constraints (NEVER rely on "
+    "numpy; specify Python `int` 64-80-bit Kronecker bigint packing, deferred `% MOD`, empty-row/col "
+    "stripping, or `itertools`/`map` C-vectorization when tight).\n"
     "4. Explicit step-by-step dry-run verifying the exact output on Sample Input 1.\n"
     "5. Critical corner cases to watch for during coding."
 )
 
 CODE_V4_CODE_FROM_PLAN_SYSTEM_PROMPT = (
     "You are an elite competitive programmer implementing a verified Grandmaster algorithm "
-    "blueprint in fast, idiomatic Python 3. Follow the mathematical plan carefully, avoid "
-    "recursion-limit or Python constant-factor traps (use iterative loops, fast I/O, compact "
-    "arrays), double-check every index and modulo operation, and output ONLY the complete "
-    "runnable Python 3 script inside a single fenced ```python code block."
+    "blueprint in fast, pure-stdlib Python 3 (NEVER import numpy or third-party packages). "
+    "Follow the mathematical plan carefully, eliminate CPython constant-factor traps (fast "
+    "sys.stdin.buffer I/O, iterative loops, 64-80-bit Python `int` bigint packing for small "
+    "vector/matrix DP, deferred `% MOD`, zero-skipping, `itertools`/`map` C-loops), double-check "
+    "every index and modulo operation, and output ONLY the complete runnable Python 3 script inside "
+    "a single fenced ```python code block."
 )
 
 # Synthesis prompt selector for production proxy & MOA orchestration:
@@ -418,6 +454,36 @@ JEV_PROMPT_STYLE_QUESTIONS = {
                 "or general non-coding answer where structured Markdown prose and headings are best "
                 "(even if source code is pasted in the prompt for inspection)."
             ),
+        },
+    },
+}
+
+# Jev very-difficult routing layer (MoA v5.2): routes Elo 2900+ / extreme Olympiad tasks
+# to MiniMax-M4 (1M context, 128K output) instead of GPT-6 Luna while keeping GLM-5.3-Flash-Go fallback.
+JEV_HARD_ROUTE_MIN_DIFF = float(os.getenv("MOA_JEV_HARD_ROUTE_MIN_DIFF", "7.0"))
+JEV_HARD_ROUTE_MIN_NOUL = float(os.getenv("MOA_JEV_HARD_ROUTE_MIN_NOUL", "0.50"))
+JEV_HARD_ROUTE_QUESTIONS = {
+    "difficulty": {
+        "type": "score",
+        "instructions": "Rate the algorithmic and mathematical difficulty of `problem`.",
+        "criteria": [
+            "Trivial or introductory coding task (basic loops/strings)",
+            "Standard easy-medium problem (Codeforces <1600 / basic DP or hash map)",
+            "Hard interview or Div2 D / Div1 A problem (Codeforces 1700-2300)",
+            "Very hard Master / ICPC Regional problem (Codeforces 2400-2850 / complex systems spec)",
+            "Extreme Legendary Grandmaster Olympiad problem (Codeforces/AtCoder Elo 2900-3500, deep math/flow/convexity/bitmask-DP proofs)",
+        ],
+    },
+    "very_difficult": {
+        "type": "noul",
+        "instructions": (
+            "Is `problem` a very difficult frontier Olympiad / Legendary Grandmaster problem "
+            "(Elo 2900+, deep mathematical reduction, flow/convex-hull/bitmask-DP/game-theory) "
+            "requiring a high-context deep-reasoning model instead of a standard fast coding model?"
+        ),
+        "criteria": {
+            "true": "Yes — frontier Grandmaster/Olympiad difficulty (Elo 2900+ or extreme math/algorithmic proof required).",
+            "false": "No — standard easy, medium, or ordinary hard coding problem.",
         },
     },
 }

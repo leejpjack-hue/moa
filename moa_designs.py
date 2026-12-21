@@ -132,7 +132,7 @@ class DesignSpec:
         for k in (
             "model", "primary", "aggregator", "fast_model", "critic", "refiner",
             "driver", "fallback", "summarizer", "difficulty_model", "judge1", "judge2",
-            "rescue_model", "adv_model", "plan_model",
+            "rescue_model", "adv_model", "plan_model", "hard_route_model", "hard_route_plan_model",
         ):
             v = p.get(k)
             if isinstance(v, str) and v:
@@ -859,6 +859,112 @@ async def jev_check_escalation(
         return 0.0, 10.0, False
 
 
+async def jev_classify_hard_difficulty(
+    problem: str,
+    *,
+    jev_model: Optional[str] = None,
+) -> Tuple[float, float, bool]:
+    """Use TypeSafe Jev to detect very difficult problems (returns `(diff_10, very_diff_noul, ok)`)."""
+    state = {"problem": _clip(problem, 16000)}
+    try:
+        data = await providers.jev_systemone(
+            state, config.JEV_HARD_ROUTE_QUESTIONS, jev_model or config.JEV_MODEL,
+        )
+        ans = data.get("answers") or {}
+        raw_diff = (ans.get("difficulty") or {}).get("score", 0.0)
+        diff_f = max(0.0, min(4.0, float(raw_diff)))
+        diff_10 = round(1.0 + (diff_f / 4.0) * 9.0, 2)
+        vd_noul = round(float((ans.get("very_difficult") or {}).get("noul", 0.0)), 3)
+        return diff_10, vd_noul, True
+    except Exception as e:  # noqa: BLE001
+        log.warning("jev_classify_hard_difficulty failed (keeping default route): %s", e)
+        return 0.0, 0.0, False
+
+
+async def _apply_jev_hard_route(
+    p: Dict[str, Any],
+    prob: str,
+    meta: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Optional Jev difficulty layer: for very difficult tasks, route to MiniMax-M4 (doubled
+    128K output / 1M context) and exclude GPT-6 Luna, keeping GLM-5.3-Flash-Go as #1 fallback."""
+    if not bool(p.get("jev_hard_route", False)):
+        return p
+    jev_m = p.get("jev_model")
+    diff_10, vd_noul, ok = await jev_classify_hard_difficulty(prob, jev_model=jev_m)
+    min_diff = float(p.get("hard_route_min_diff", config.JEV_HARD_ROUTE_MIN_DIFF))
+    min_noul = float(p.get("hard_route_min_noul", config.JEV_HARD_ROUTE_MIN_NOUL))
+    meta["jev_hard_ok"] = ok
+    meta["jev_hard_diff"] = diff_10
+    meta["jev_hard_noul"] = vd_noul
+    is_hard = bool(ok and (diff_10 >= min_diff or vd_noul >= min_noul))
+    meta["jev_hard_routed"] = is_hard
+    if not is_hard:
+        return p
+
+    hard_model = str(p.get("hard_route_model") or "claude-haiku-5.5")
+    hard_plan_model = str(p.get("hard_route_plan_model") or hard_model)
+    exclude = set(p.get("hard_route_exclude_models") or ["gpt-6-luna"])
+    hard_reason = str(p.get("hard_route_reasoning") or "high")
+    hard_mt = int(p.get("hard_route_max_tokens") or 128000)
+
+    out = dict(p)
+    old_proposers = list(p.get("proposers") or [])
+    new_proposers = [m for m in old_proposers if m not in exclude]
+    if hard_model not in new_proposers:
+        new_proposers.insert(0, hard_model)
+    out["proposers"] = new_proposers
+
+    per_r = dict(p.get("per_model_reasoning") or {})
+    per_r[hard_model] = hard_reason
+    out["per_model_reasoning"] = per_r
+
+    per_mt = dict(p.get("per_model_max_tokens") or {})
+    per_mt[hard_model] = max(int(per_mt.get(hard_model, 0)), hard_mt)
+    out["per_model_max_tokens"] = per_mt
+
+    out["aggregator"] = hard_model
+    old_fb = list(p.get("aggregator_fallbacks") or ["glm-5.3-flash-go", "deepseek-v4.1-flash"])
+    new_fb = [m for m in old_fb if m not in exclude and m != hard_model]
+    if "glm-5.3-flash-go" not in new_fb and "glm-5.3-flash-go" != hard_model:
+        new_fb.insert(0, "glm-5.3-flash-go")
+    out["aggregator_fallbacks"] = new_fb
+    out["agg_reasoning"] = hard_reason
+    out["agg_max_tokens"] = hard_mt
+    out["adv_model"] = hard_model
+    out["adv_max_tokens"] = max(int(p.get("adv_max_tokens", 32768)), min(65536, hard_mt))
+    out["plan_model"] = hard_plan_model
+    out["plan_max_tokens"] = hard_mt
+    if out.get("rescue_model") in exclude:
+        out["rescue_model"] = hard_model
+
+    # Boost timeouts & soft budget on the Jev very-difficult route so MiniMax-M4 (~88 tok/s)
+    # has room to complete 50K-100K reasoning + code tokens without premature 420s cutoffs.
+    if p.get("hard_route_proposer_timeout_s") is not None:
+        out["proposer_timeout_s"] = float(p["hard_route_proposer_timeout_s"])
+    if p.get("hard_route_call_timeout_s") is not None:
+        out["call_timeout_s"] = float(p["hard_route_call_timeout_s"])
+    if p.get("hard_route_task_budget_s") is not None:
+        out["task_budget_s"] = float(p["hard_route_task_budget_s"])
+
+    meta["jev_hard_route_model"] = hard_model
+    meta["jev_hard_route_max_tokens"] = hard_mt
+    meta["jev_hard_route_call_timeout_s"] = out.get("call_timeout_s")
+    meta["jev_hard_route_task_budget_s"] = out.get("task_budget_s")
+    meta["jev_hard_route_excluded"] = sorted(exclude)
+    return out
+
+
+def _with_system_hint(messages: List[dict], hint: str) -> List[dict]:
+    """Attach a concise system prompt to proposer messages without altering original user prompt text."""
+    if not hint:
+        return messages
+    sys_parts = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
+    rest = [m for m in messages if m.get("role") != "system"]
+    combined = "\n\n".join(sys_parts + [hint]) if sys_parts else hint
+    return [{"role": "system", "content": combined}, *rest]
+
+
 # ---------------------------------------------------------------------------
 # Single-turn MoA design runner
 # ---------------------------------------------------------------------------
@@ -892,6 +998,12 @@ async def run_single_turn_design(
             return text, meta
 
         if kind in ("classic_essay", "classic_code", "classic_auto"):
+            if kind == "classic_code" and bool(p.get("jev_hard_route", False)):
+                p = await _apply_jev_hard_route(p, _problem_text(messages), meta)
+                if p.get("task_budget_s") is not None:
+                    deadline_mono = time.monotonic() + max(30.0, float(p["task_budget_s"]))
+                if p.get("call_timeout_s") is not None:
+                    call_timeout_s = float(p["call_timeout_s"])
             proposers: List[str] = list(p["proposers"])
             aggregator: str = p["aggregator"]
             layers = max(1, min(3, int(p.get("layers", 1))))
@@ -936,7 +1048,10 @@ async def run_single_turn_design(
             )
             prot_to_s = float(p.get("protected_timeout_s", hard_to_s)) if protected_keys else None
 
-            cur_msgs = messages
+            cur_msgs = (
+                _with_system_hint(messages, config.CODE_V5_HARD_PROPOSER_SYSTEM_PROMPT)
+                if meta.get("jev_hard_routed") else messages
+            )
             named_proposals: List[Tuple[str, str]] = []
             for layer_idx in range(layers):
                 async def _run_p(m: str, inp_msgs=cur_msgs, l_idx=layer_idx):
@@ -1100,6 +1215,12 @@ async def run_single_turn_design(
             return text, meta
 
         if kind in ("jev_select", "jev_top2_agg"):
+            if bool(p.get("jev_hard_route", False)):
+                p = await _apply_jev_hard_route(p, _problem_text(messages), meta)
+                if p.get("task_budget_s") is not None:
+                    deadline_mono = time.monotonic() + max(30.0, float(p["task_budget_s"]))
+                if p.get("call_timeout_s") is not None:
+                    call_timeout_s = float(p["call_timeout_s"])
             proposers = list(p["proposers"])
             p_temp = float(p.get("proposer_temp", 0.4))
             p_max = int(p.get("proposer_max_tokens", 16384))
@@ -1123,12 +1244,17 @@ async def run_single_turn_design(
             )
             prot_to_s = float(p.get("protected_timeout_s", hard_to_s)) if protected_keys else None
 
+            proposer_msgs = (
+                _with_system_hint(messages, config.CODE_V5_HARD_PROPOSER_SYSTEM_PROMPT)
+                if meta.get("jev_hard_routed") else messages
+            )
+
             async def _run_p(m: str):
                 try:
                     r = per_model_r.get(m, p_reason)
                     mmt = int(per_model_mt.get(m, p_max))
                     txt, hit = await _complete_cached(
-                        m, messages, p_temp, mmt, r, cache=cache,
+                        m, proposer_msgs, p_temp, mmt, r, cache=cache,
                         call_timeout_s=hard_to_s, deadline_mono=deadline_mono,
                     )
                     return m, txt, hit
@@ -1613,8 +1739,8 @@ def build_default_designs() -> Dict[str, DesignSpec]:
         DesignSpec(
             name="baseline:minimax-m4",
             kind="single",
-            description="Single model baseline: MiniMax-M4 (medium reasoning)",
-            params={"model": "minimax-m4", "reasoning": "medium", "temperature": 0.2},
+            description="Single model baseline: MiniMax-M4 (medium reasoning, 64K output / 1M context)",
+            params={"model": "minimax-m4", "reasoning": "medium", "temperature": 0.2, "max_tokens": 65536},
         ),
         DesignSpec(
             name="baseline:minimax-m3.1-flash",
@@ -1906,7 +2032,7 @@ def build_default_designs() -> Dict[str, DesignSpec]:
         DesignSpec(
             name="exec-opt1-v5",
             kind="classic_code",
-            description="MoA v5 Option 1: v4 + 64K Anti-Truncation & GLM-5.3-Flash-Go Fallback + Graceful Deadline Budget & Protected Specialist Quorum (#1) + Empirical Truth-Table Induction (#2) + TLE/Counterexample Plan-Then-Code Escalation (#5)",
+            description="MoA v5.2 Option 1: v5.1 + Jev Very-Difficult Layer (Claude Haiku 5.5 128K, no GPT-6 Luna on extreme tasks) + GLM-5.3-Flash-Go Fallback",
             params={
                 "proposers": ["gpt-6-luna", "glm-5.3-flash-go", "deepseek-v4.1-flash"],
                 "per_model_reasoning": {
@@ -1918,11 +2044,24 @@ def build_default_designs() -> Dict[str, DesignSpec]:
                     "gpt-6-luna": 65536,
                     "glm-5.3-flash-go": 65536,
                     "deepseek-v4.1-flash": 65536,
+                    "claude-haiku-5.5": 65536,
                 },
                 "aggregator": "gpt-6-luna",
-                "aggregator_fallbacks": ["glm-5.3-flash-go", "deepseek-v4.1-flash", "minimax-m4-oai"],
+                "aggregator_fallbacks": ["glm-5.3-flash-go", "deepseek-v4.1-flash", "claude-haiku-5.5"],
                 "rescue_model": "deepseek-v4.1-flash",
                 "rescue_reasoning": "high",
+                "jev_model": "jev-1.16.0",
+                "jev_hard_route": True,
+                "hard_route_model": "claude-haiku-5.5",
+                "hard_route_plan_model": "claude-haiku-5.5",
+                "hard_route_exclude_models": ["gpt-6-luna"],
+                "hard_route_min_diff": 7.0,
+                "hard_route_min_noul": 0.50,
+                "hard_route_reasoning": "high",
+                "hard_route_max_tokens": 128000,
+                "hard_route_proposer_timeout_s": 600.0,
+                "hard_route_call_timeout_s": 600.0,
+                "hard_route_task_budget_s": 1320.0,
                 "adv_verify": True,
                 "adv_model": "gpt-6-luna",
                 "adv_reasoning": "medium",
@@ -1957,25 +2096,36 @@ def build_default_designs() -> Dict[str, DesignSpec]:
         DesignSpec(
             name="exec-jev116-v5",
             kind="jev_top2_agg",
-            description="MoA v5 Jev 1.16.0 Top-2: v4 + 64K Anti-Truncation & GLM-5.3-Flash-Go Fallback + Graceful Deadline Budget & Protected Specialist Quorum (#1) + Empirical Truth-Table Induction (#2) + TLE/Counterexample Plan-Then-Code Escalation (#5)",
+            description="MoA v5.2 Jev 1.16.0 Top-2: v5.1 + Jev Very-Difficult Layer (routes extreme tasks to Claude Haiku 5.5 128K without GPT-6 Luna) + GLM-5.3-Flash-Go Fallback",
             params={
-                "proposers": ["gpt-6-luna", "minimax-m4-oai", "glm-5.3-flash-go", "deepseek-v4.1-flash"],
+                "proposers": ["gpt-6-luna", "claude-haiku-5.5", "glm-5.3-flash-go", "deepseek-v4.1-flash"],
                 "per_model_reasoning": {
                     "gpt-6-luna": "medium",
-                    "minimax-m4-oai": "medium",
+                    "claude-haiku-5.5": "medium",
                     "glm-5.3-flash-go": "medium",
                     "deepseek-v4.1-flash": "high",
                 },
                 "per_model_max_tokens": {
                     "gpt-6-luna": 65536,
-                    "minimax-m4-oai": 32768,
+                    "claude-haiku-5.5": 65536,
                     "glm-5.3-flash-go": 65536,
                     "deepseek-v4.1-flash": 65536,
                 },
                 "aggregator": "gpt-6-luna",
-                "aggregator_fallbacks": ["glm-5.3-flash-go", "deepseek-v4.1-flash", "minimax-m4-oai"],
+                "aggregator_fallbacks": ["glm-5.3-flash-go", "deepseek-v4.1-flash", "claude-haiku-5.5"],
                 "rescue_model": "deepseek-v4.1-flash",
                 "rescue_reasoning": "high",
+                "jev_hard_route": True,
+                "hard_route_model": "claude-haiku-5.5",
+                "hard_route_plan_model": "claude-haiku-5.5",
+                "hard_route_exclude_models": ["gpt-6-luna"],
+                "hard_route_min_diff": 7.0,
+                "hard_route_min_noul": 0.50,
+                "hard_route_reasoning": "high",
+                "hard_route_max_tokens": 128000,
+                "hard_route_proposer_timeout_s": 600.0,
+                "hard_route_call_timeout_s": 600.0,
+                "hard_route_task_budget_s": 1320.0,
                 "adv_verify": True,
                 "adv_model": "gpt-6-luna",
                 "adv_reasoning": "medium",

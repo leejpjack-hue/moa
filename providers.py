@@ -132,6 +132,7 @@ MODELS: Dict[str, Tuple[str, str]] = {
     "mimo-v2.6-pro":     ("opencode", os.getenv("MIMO_26_PRO_MODEL",    "mimo-v2.6-pro")),
     "kimi-k2.7-code":    ("opencode", os.getenv("KIMI_CODE_MODEL",      "kimi-k2.7-code")),
     "kimi-k3":           ("opencode", os.getenv("KIMI_K3_MODEL",        "kimi-k3")),
+    "kimi-k3.1-pro":     ("opencode", os.getenv("KIMI_K31_PRO_MODEL",   "kimi-k3.1-pro")),
     "qwen3.7-plus":      ("opencode", os.getenv("QWEN_MODEL",           "qwen3.7-plus")),
     "qwen3.8-flash":     ("opencode", os.getenv("QWEN_38_FLASH_MODEL",  "qwen3.8-flash")),
     "qwen3.8-max":       ("opencode", os.getenv("QWEN_38_MAX_MODEL",    "qwen3.8-max")),
@@ -531,13 +532,16 @@ async def _anthropic_complete(provider: str, model_id: str, messages: List[dict]
     if level in _THINK_ON and max_tokens > 1280:
         # Anthropic extended thinking requires temperature to be left at default.
         # Reserve generous room for actual answer/code tokens so thinking cannot starve output.
-        reserve = 4096 if max_tokens >= 8192 else 1024
+        reserve = 8192 if max_tokens >= 65536 else (4096 if max_tokens >= 8192 else 1024)
         if level == "max":
-            budget = min(max_tokens - reserve, 12288)
+            cap = 24576 if max_tokens >= 65536 else 12288
+            budget = min(max_tokens - reserve, cap)
         elif level == "high":
-            budget = min(max_tokens - reserve, 6144)
+            cap = 16384 if max_tokens >= 65536 else 6144
+            budget = min(max_tokens - reserve, cap)
         else:
-            budget = min(max_tokens - reserve, 3072)
+            cap = 8192 if max_tokens >= 65536 else 3072
+            budget = min(max_tokens - reserve, cap)
         payload["thinking"] = {"type": "enabled", "budget_tokens": max(1024, budget)}
     else:
         payload["temperature"] = temperature
@@ -656,7 +660,7 @@ async def complete(model_key: str, messages: List[dict], temperature: float,
                 **kwargs, **({"extra_body": extra} if extra else {}),
             )
         elif _is_max_tokens_rejected(e) and max_tokens > 16384:
-            fallback_mt = min(max_tokens // 2, 32768)
+            fallback_mt = min(max_tokens // 2, 65536) if max_tokens > 65536 else min(max_tokens // 2, 32768)
             log.warning("model %s rejected max_tokens=%d; retrying with %d", model_key, max_tokens, fallback_mt)
             kwargs["max_tokens"] = fallback_mt
             resp = await client.chat.completions.create(

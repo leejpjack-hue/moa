@@ -14,6 +14,7 @@ Uses serialized 1-CPU grading (zero contention) and logs full per-stage telemetr
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import os
@@ -26,10 +27,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-# Must be set before importing providers so AsyncOpenAI / httpx clients never preempt 420s calls.
+# Must be set before importing providers so AsyncOpenAI / httpx clients never preempt 900s hard-route calls.
 os.environ["MOA_ENFORCE_OPENCODE_POLICY"] = "1"
-os.environ["MOA_TIMEOUT"] = "460"
-os.environ["MOA_BENCH_CALL_TIMEOUT"] = "420"
+os.environ["MOA_TIMEOUT"] = "1000"
+os.environ["MOA_BENCH_CALL_TIMEOUT"] = "900"
 
 import moa_designs
 import providers
@@ -57,14 +58,14 @@ def _build_v5_spec() -> moa_designs.DesignSpec:
     return spec
 
 
-async def run_v5_bosses() -> None:
+async def run_v5_bosses(selected_ids: List[str], *, fresh: bool = False) -> None:
     all_tasks = {t["task_id"]: t for t in load_beyond_ceiling_tasks()}
-    boss_tasks = [all_tasks[tid] for tid in BOSS_IDS if tid in all_tasks]
+    boss_tasks = [all_tasks[tid] for tid in selected_ids if tid in all_tasks]
     spec = _build_v5_spec()
     cache = moa_designs.DraftCache(DRAFT_CACHE_PATH, enabled=True)
 
     ckpt: Dict[str, dict] = {}
-    if os.path.exists(V5_CKPT_PATH):
+    if not fresh and os.path.exists(V5_CKPT_PATH):
         try:
             ckpt = json.loads(open(V5_CKPT_PATH, encoding="utf-8").read())
         except Exception:  # noqa: BLE001
@@ -107,7 +108,10 @@ async def run_v5_bosses() -> None:
         meta: Dict[str, Any] = {}
         # Outer safety ceiling sits 100s ABOVE the internal soft task_budget_s so soft deadline
         # always returns the best verified candidate cleanly instead of raising TimeoutError.
-        outer_cap = float(spec.params.get("task_budget_s", 780.0)) + 100.0
+        outer_cap = float(
+            spec.params.get("hard_route_task_budget_s")
+            or spec.params.get("task_budget_s", 960.0)
+        ) + 180.0
         with providers.session_scope(f"bcv5-{tid}"), providers.usage_scope() as usage:
             try:
                 raw, meta = await asyncio.wait_for(
@@ -146,6 +150,8 @@ async def run_v5_bosses() -> None:
         }
 
         tags: List[str] = []
+        if meta.get("jev_hard_routed"):
+            tags.append(f"JEV_HARD->{meta.get('jev_hard_route_model')}@{meta.get('jev_hard_route_max_tokens')}(d={meta.get('jev_hard_diff')})")
         if meta.get("specialist_sole_passer"):
             tags.append(f"SPEC={meta['specialist_sole_passer']}")
         if meta.get("adv_oracle_validated"):
@@ -231,4 +237,9 @@ async def run_v5_bosses() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(run_v5_bosses())
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bosses", default=",".join(BOSS_IDS), help="Comma-separated task IDs")
+    ap.add_argument("--fresh", action="store_true", help="Ignore prior task checkpoint")
+    args = ap.parse_args()
+    ids = [x.strip() for x in args.bosses.split(",") if x.strip()]
+    asyncio.run(run_v5_bosses(ids, fresh=args.fresh))

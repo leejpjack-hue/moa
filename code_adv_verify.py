@@ -487,12 +487,20 @@ def _audit_stdin(
         if to:
             hard.append(
                 f"[Max-Constraint Stress] TIMEOUT (>{stress_timeout:.1f}s) on generated large input "
-                f"(first line: {suite.stress_input.splitlines()[0][:80]!r}). Optimize asymptotic complexity!"
+                f"(first line: {suite.stress_input.splitlines()[0][:80]!r}). Optimize asymptotic "
+                f"complexity and CPython 3.13 pure-stdlib inner loops (bigint bit-packing, defer % MOD, "
+                f"strip empty rows/cols, skip zeros, itertools/map — NO numpy)!"
             )
         elif rc != 0:
             err_tail = "\n".join((err.strip().splitlines() or ["RuntimeError"])[-4:])
             hard.append(
                 f"[Max-Constraint Stress] CRASH ({dt:.2f}s) on generated large input:\n{err_tail[:240]}"
+            )
+        elif dt >= 3.5:
+            hard.append(
+                f"[Max-Constraint Stress] SLOW ({dt:.2f}s >= 3.5s — high TLE risk on dense hidden tests). "
+                f"Micro-optimize CPython 3.13 inner loops (pure stdlib only, 64-80-bit bigint packing, "
+                f"defer % MOD, strip empty rows/cols, skip zero multipliers)!"
             )
         else:
             passed += 1
